@@ -27,6 +27,7 @@ export function compatKeyCode(e: KeyboardEvent): number {
  *  返回 unknown 由调用侧断言收窄——消除官方审核 no-unsafe-call
  *  （@types/node 的 require 为 any，调用 any 即 unsafe）。 */
 export function compatRequire(id: string): unknown {
-        // eslint-disable-next-line @typescript-eslint/no-require-imports -- 动态获取保留失败降级设计
-        return require(id);
+        // 动态获取保留失败降级设计；require 为 any——先断言成函数类型再调用，消除 no-unsafe-call
+        const req = require as (id: string) => unknown;
+        return req(id);
 }

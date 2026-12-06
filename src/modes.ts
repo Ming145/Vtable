@@ -4,7 +4,6 @@
 
 import { Platform, setIcon } from 'obsidian';
 import type { VtData, VtMode } from './builder';
-import type { VtSettings } from './main';
 
 /** RC 角标/把手防重绑标记：用交叉类型挂自定义标记，替代无类型断言（官方 eslint 禁 any） */
 type VtRcBindFlags = HTMLElement & {

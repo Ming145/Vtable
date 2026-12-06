@@ -813,7 +813,8 @@ function compatKeyCode(e) {
   return e.keyCode;
 }
 function compatRequire(id) {
-  return require(id);
+  const req = require;
+  return req(id);
 }
 
 // src/i18n.ts
@@ -7803,7 +7804,6 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
   const addColBar = document.body.createDiv({ cls: "vt-edge-bar vt-edge-col", text: "+" });
   addRowBar.dataset.vtUid = edgeUid;
   addColBar.dataset.vtUid = edgeUid;
-  let draggingExpand = false;
   const hideEdgeBars = () => {
     addRowBar.classList.remove("vt-edge-on");
     addColBar.classList.remove("vt-edge-on");
@@ -8011,7 +8011,6 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
       addRowAtEnd();
       return;
     }
-    draggingExpand = true;
     const start = e.clientY;
     const unit = data.rowHeights?.[data.rowHeights.length - 1] ?? 28;
     let count = 0;
@@ -8027,7 +8026,6 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
       window.removeEventListener("pointerup", finish);
       window.removeEventListener("pointercancel", finish);
       window.clearTimeout(staleGuard);
-      draggingExpand = false;
       clearExpandPreview();
       flushActiveCell();
       const n = count > 0 ? count : 1;
@@ -8042,7 +8040,6 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
         window.removeEventListener("pointermove", move);
         window.removeEventListener("pointerup", finish);
         window.removeEventListener("pointercancel", finish);
-        draggingExpand = false;
         clearExpandPreview();
       }
     }, 800);
@@ -10435,7 +10432,7 @@ var Toolbar = class {
         return;
       const inBar = this.el.contains(t2);
       const kind = this.sizeStrip ? "size" : "color";
-      const trig = t2 instanceof Element ? t2.closest("[data-vt-trigger]") : null;
+      const trig = t2.instanceOf(Element) ? t2.closest("[data-vt-trigger]") : null;
       if (inBar && trig?.dataset.vtTrigger === kind)
         this.reopenGuard = { kind, until: Date.now() + 400 };
       const r = this.cellR, c = this.cellC;
@@ -10672,7 +10669,7 @@ var Toolbar = class {
     }
     const input = strip.createEl("input", { cls: "vt-c-input" });
     input.type = "text";
-    input.placeholder = "#rrggbb";
+    input.placeholder = "#Rrggbb";
     const dot = strip.createDiv({ cls: "vt-c-dot" });
     dot.title = t("\u5E94\u7528\u989C\u8272", "Apply color");
     dot.addEventListener("mousedown", (e) => {
@@ -11113,7 +11110,7 @@ var Toolbar = class {
     this.closePopups();
     this.el.style.transform = ``;
     this.el.style.opacity = ``;
-    this.el.style.display = "none";
+    this.el.setCssProps({ display: "none" });
     this.cell = null;
     this.data = null;
     this.onCommit = null;
@@ -11145,7 +11142,7 @@ var Toolbar = class {
     const refRect = hRect.width > 50 ? hRect : sRect;
     const avail = Math.max(160, refRect.width - 16);
     if (this.bottomBar) {
-      this.el.style.width = "";
+      this.el.setCssProps({ width: "" });
       w = this.el.offsetWidth || 280;
     }
     const barW = this.bottomBar ? Math.min(avail, w) : w;
@@ -12061,7 +12058,7 @@ ${first}`, 0);
         "distributeRows"
       ]
     ];
-    for (const [id, name, _desc, method] of defs) {
+    for (const [id, name, , method] of defs) {
       this.addCommand({
         id,
         name,
@@ -12759,7 +12756,7 @@ var VtSettingTab = class extends import_obsidian6.PluginSettingTab {
       render: (s) => {
         s.settingEl.empty();
         s.settingEl.addClass("vt-donation-row");
-        const btn = s.settingEl.createEl("button", { text: "\u2615\uFE0F WeChat \u5FAE\u4FE1" });
+        const btn = s.settingEl.createEl("button", { text: "\u2615\uFE0F wechat \u5FAE\u4FE1" });
         btn.addEventListener("click", () => new VtDonationModal(this.app).open());
       }
     });

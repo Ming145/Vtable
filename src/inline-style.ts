@@ -457,7 +457,7 @@ export function restyleRange(
         // 3) 两端都跨过选区、且与目标格式无关的包裹：只包核心，再按原次序套回去
         let common = 0;
         while (common < stackA.length && common < stackB.length
-                && stackA[common]!.kind === stackB[common]!.kind && stackA[common]!.at === stackB[common]!.at) common++;
+                && stackA[common].kind === stackB[common].kind && stackA[common].at === stackB[common].at) common++;
         const kept = stackA.slice(0, common).filter(c => !provides(c, fmt));
         const kOpens = kept.map(c => c.open).join('');
         const kCloses = [...kept].reverse().map(c => c.close).join('');

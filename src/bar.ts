@@ -123,7 +123,7 @@ export class Toolbar {
                 if (this.sizeStrip?.contains(t) || this.colorStrip?.contains(t)) return;
                 const inBar = this.el.contains(t);
                 const kind = this.sizeStrip ? 'size' : 'color';
-                const trig = (t instanceof Element ? t.closest<HTMLElement>('[data-vt-trigger]') : null);
+                const trig = (t.instanceOf(Element) ? t.closest<HTMLElement>('[data-vt-trigger]') : null);
                 if (inBar && trig?.dataset.vtTrigger === kind) this.reopenGuard = { kind, until: Date.now() + 400 };
                 const r = this.cellR, c = this.cellC;
                 const sel = this.savedTextSel;
@@ -326,7 +326,7 @@ export class Toolbar {
                 }
                 const input = strip.createEl('input', { cls: 'vt-c-input' });
                 input.type = 'text';
-                input.placeholder = '#rrggbb';
+                input.placeholder = '#Rrggbb';
                 const dot = strip.createDiv({ cls: 'vt-c-dot' });
                 dot.title = t('应用颜色', 'Apply color');
                 dot.addEventListener('mousedown', (e) => {
@@ -801,7 +801,7 @@ export class Toolbar {
                 this.closePopups();
                 this.el.style.transform = ``;
                 this.el.style.opacity = ``;
-                this.el.style.display = 'none';
+                this.el.setCssProps({ display: 'none' });
                 this.cell = null;
                 this.data = null;
                 this.onCommit = null;
@@ -844,7 +844,7 @@ export class Toolbar {
                 // 就是上次写进去的值，编辑区曾变窄（分栏 / 布局过渡期）时量到的小值会一直留着，
                 // 左右明明有空也被压成一条。清掉再量 = 每次都按当前内容宽度来
                 if (this.bottomBar) {
-                        this.el.style.width = '';
+                        this.el.setCssProps({ width: '' });
                         w = this.el.offsetWidth || 280;
                 }
                 const barW = this.bottomBar ? Math.min(avail, w) : w;

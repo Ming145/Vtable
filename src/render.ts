@@ -2146,7 +2146,6 @@ export function renderBlock(
         const addColBar = document.body.createDiv({ cls: 'vt-edge-bar vt-edge-col', text: '+' });
         addRowBar.dataset.vtUid = edgeUid;
         addColBar.dataset.vtUid = edgeUid;
-        let draggingExpand = false;
 
         const hideEdgeBars = () => {
                 addRowBar.classList.remove('vt-edge-on');
@@ -2376,7 +2375,6 @@ export function renderBlock(
                 }
                 // 问题4：拖拽态不隐藏加号（用户令：隐藏后反而触发不了拖拽状态）。
                 // 只在 pointerup 落定后才按新焦点重算显隐（updateEdgeBars）
-                draggingExpand = true;
                 const start = e.clientY;
                 const unit = (data.rowHeights?.[data.rowHeights.length - 1] ?? 28);
                 let count = 0;
@@ -2389,7 +2387,6 @@ export function renderBlock(
                         window.removeEventListener('pointerup', finish);
                         window.removeEventListener('pointercancel', finish);
                         window.clearTimeout(staleGuard);
-                        draggingExpand = false;
                         clearExpandPreview();
                         flushActiveCell();
                         const n = count > 0 ? count : 1;
@@ -2405,7 +2402,6 @@ export function renderBlock(
                                 window.removeEventListener('pointermove', move);
                                 window.removeEventListener('pointerup', finish);
                                 window.removeEventListener('pointercancel', finish);
-                                draggingExpand = false;
                                 clearExpandPreview();
                         }
                 }, 800);

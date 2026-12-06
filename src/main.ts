@@ -4,12 +4,12 @@ import type { App } from 'obsidian';
 import type { EditorView } from '@codemirror/view';
 import type { Extension, Text } from '@codemirror/state';
 import {
-        blankSource, mdTableToSource, htmlTableToSource,
+        mdTableToSource, htmlTableToSource,
         parseSource, gridToMdTable, gridToHtmlTable, Grid,
         blankGrid, serialize,
         type HtmlExportStyle,
 } from './builder';
-import { renderBlock, getActiveTableController, flushAllTableControllers, requestInitialFocus, noteScrollAnchor, refreshAllTableAppearance, DEFAULT_CONTEXT_MENU, effTblStyle, effZebra, zebraTintOf, contrastTextColor, resolveThemeAccent } from './render';
+import { renderBlock, getActiveTableController, flushAllTableControllers, requestInitialFocus, noteScrollAnchor, refreshAllTableAppearance, DEFAULT_CONTEXT_MENU, contrastTextColor, resolveThemeAccent } from './render';
 import { setUiLang, t, REPO_URL, barLegend } from './i18n';
 import { VT_MENU_ACTIONS } from './render';
 import { LUCIDE_ICONS } from './icons';
@@ -512,7 +512,7 @@ export default class VtPlugin extends Plugin {
                         ['vt-rc-even-rows', t('平均分布行高（RC）', 'Distribute rows evenly (RC)'),
                                 t('RC 模式下把所有行高设为相同值（总高不变）', 'Set all row heights equal in RC mode (total height unchanged)'), 'distributeRows'],
                 ];
-                for (const [id, name, _desc, method] of defs) {
+                for (const [id, name, , method] of defs) {
                         this.addCommand({
                                 id, name,
                                 callback: () => {
@@ -1280,7 +1280,7 @@ class VtSettingTab extends PluginSettingTab {
                 render: (s) => {
                         s.settingEl.empty();
                         s.settingEl.addClass('vt-donation-row');
-                        const btn = s.settingEl.createEl('button', { text: '☕️ WeChat 微信' });
+                        const btn = s.settingEl.createEl('button', { text: '☕️ wechat 微信' });
                         btn.addEventListener('click', () => new VtDonationModal(this.app).open());
                 },
         });
