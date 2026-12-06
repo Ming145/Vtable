@@ -507,6 +507,19 @@ export class FillHandle {
                 if (this.menuState) this.placeMenu();
         }
 
+        /** 问题8：编辑区可视矩形（.cm-scroller）。柄/圆点/菜单都是 body 直挂 fixed，
+         *  仅靠 z-index 仍会画在 Obsidian 标签栏/顶栏之上——必须按几何钳进编辑区矩形。 */
+        private editorRect(td?: HTMLElement | null): { top: number; bottom: number; left: number; right: number } {
+                const sc = td?.closest<HTMLElement>('.cm-scroller')
+                        ?? document.querySelector<HTMLElement>('.workspace-leaf.mod-active .cm-scroller')
+                        ?? null;
+                if (sc) {
+                        const r = sc.getBoundingClientRect();
+                        return { top: r.top, bottom: r.bottom, left: r.left, right: r.right };
+                }
+                return { top: 0, bottom: window.innerHeight, left: 0, right: window.innerWidth };
+        }
+
         private placeHandle() {
                 const a = this.anchor!;
                 const td = this.deps.cellTd(a.r, a.c);
@@ -534,13 +547,22 @@ export class FillHandle {
                         }
                 }
                 const S = HANDLE_SIZE;
-                this.el.style.display = `block`;
                 // 完全在格子内部：垂直间隙 4px（19:51 下移 2px）；水平间隙 2px
                 const cs = getComputedStyle(td);
                 const vgap = (parseFloat(cs.borderBottomWidth) || 0) + 4;
                 const hgap = (parseFloat(cs.borderRightWidth) || 0) + 2;
-                this.el.style.left = `${Math.round(rect.right - hgap - S)}px`;
-                this.el.style.top = `${Math.round(rect.bottom - vgap - S)}px`;
+                const left = Math.round(rect.right - hgap - S);
+                const top = Math.round(rect.bottom - vgap - S);
+                // 问题8：柄的落点越出编辑区（页面滚到顶/底，格子被顶栏遮住）→ 直接不画，
+                // 滚回来再出现（与上面 wrap 钳制同语义：越界即隐藏，不做部分贴边）
+                const doc = this.editorRect(td);
+                if (top < doc.top || top + S > doc.bottom || left < doc.left || left + S > doc.right) {
+                        this.el.style.display = `none`;
+                        return;
+                }
+                this.el.style.display = `block`;
+                this.el.style.left = `${left}px`;
+                this.el.style.top = `${top}px`;
         }
 
         /* ---------- 拖动 ---------- */
@@ -680,6 +702,10 @@ export class FillHandle {
                         // 兄弟双层同位：可见三角右下顶点=(rect.right-hgap, rect.bottom-vgap)
                         const left = Math.round(rect.right - hgap - DOT_SIZE);
                         const top = Math.round(rect.bottom - vgap - DOT_SIZE);
+                        // 问题8：拖动经过的格滚出编辑区（越出顶/底/左右）→ 该圆点不画，
+                        // 否则圆点会压在 Obsidian 标签栏/顶栏上
+                        const doc = this.editorRect(td);
+                        if (top < doc.top || top + DOT_SIZE > doc.bottom || left < doc.left || left + DOT_SIZE > doc.right) continue;
                         hit.style.left = `${left}px`;
                         hit.style.top = `${top}px`;
                         draw.style.left = `${left}px`;
@@ -748,11 +774,13 @@ export class FillHandle {
                 }
                 const vw = window.innerWidth;
                 const vh = window.innerHeight;
+                // 问题8：菜单也按编辑区矩形钳制——页面滚到顶时菜单不得弹到 Obsidian 标签栏上
+                const doc = this.editorRect(this.deps.cellTd(m.cells[0]?.r ?? -1, m.cells[0]?.c ?? -1));
                 let left = rect.right - mw; // 末端格右对齐
-                left = Math.max(8, Math.min(left, vw - mw - 8));
+                left = Math.max(doc.left + 8, Math.min(left, Math.min(vw, doc.right) - mw - 8));
                 let top = rect.bottom + 6;
-                if (top + mh > vh - 8) top = rect.top - mh - 6; // 下方放不下 → 上方
-                top = Math.max(8, top);
+                if (top + mh > Math.min(vh, doc.bottom) - 8) top = rect.top - mh - 6; // 下方放不下 → 上方
+                top = Math.max(doc.top + 8, top);
                 this.menu.style.left = `${Math.round(left)}px`;
                 this.menu.style.top = `${Math.round(top)}px`;
         }

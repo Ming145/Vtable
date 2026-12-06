@@ -22,7 +22,7 @@ __export(main_exports, {
   default: () => VtPlugin
 });
 module.exports = __toCommonJS(main_exports);
-var import_obsidian5 = require("obsidian");
+var import_obsidian6 = require("obsidian");
 
 // src/builder.ts
 var RC_HANDLE_RE = /<div\s+class="vt-rc-handle[^"]*"[^>]*>\s*<\/div>/gi;
@@ -32,7 +32,55 @@ function stripRcHandles(html) {
 function escapeHtml(s) {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
-function mdInlineToHtml(s) {
+function tagColor(content) {
+  let h = 2166136261;
+  for (let i = 0; i < content.length; i++) {
+    h ^= content.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const palettes = [
+    { bg: "#ffd6d6", fg: "#7a2e2e" },
+    { bg: "#d6e8ff", fg: "#22456e" },
+    { bg: "#d6f5dd", fg: "#256037" },
+    { bg: "#fff0c7", fg: "#6b5318" },
+    { bg: "#ead9ff", fg: "#523273" },
+    { bg: "#d9f2f5", fg: "#20545e" },
+    { bg: "#ffe0d0", fg: "#704020" },
+    { bg: "#e6e6fa", fg: "#42427a" }
+  ];
+  return palettes[Math.abs(h) % palettes.length];
+}
+var TAG_PILL_RE = /(^|[\s(])#([^\s<#][^\s<]*)/g;
+function tagPillReplace(text, pill) {
+  return text.replace(TAG_PILL_RE, (_m, lead, content) => `${lead}${pill(content)}`);
+}
+function exportTagPill(content) {
+  const c = tagColor(content);
+  return `<span style="display:inline-block;padding:1px 10px;border-radius:999px;line-height:1.35;font-weight:500;white-space:nowrap;background-color:${c.bg};color:${c.fg}">${content}</span>`;
+}
+function renderTagSpans(s) {
+  return tagPillReplace(s, (content) => {
+    const c = tagColor(content);
+    return `<span class="vt-tag-pill" style="background-color:${c.bg};color:${c.fg}">${content}</span>`;
+  });
+}
+function renderExportTagSpans(s) {
+  return tagPillReplace(s, exportTagPill);
+}
+function cellHtmlForExport(src) {
+  return src.split(/(<[^>]*>)/).map((part) => {
+    if (part.startsWith("<"))
+      return part;
+    const ents = [];
+    const text = part.replace(/&(?:[a-zA-Z][a-zA-Z0-9]*|#\d+|#x[0-9a-fA-F]+);/g, (m) => {
+      const idx = ents.length;
+      ents.push(m);
+      return `${idx}`;
+    });
+    return mdInlineToHtml(text, renderExportTagSpans).replace(/\x02(\d+)\x03/g, (_m, idx) => ents[parseInt(idx, 10)]);
+  }).join("");
+}
+function mdInlineToHtml(s, pill = renderTagSpans) {
   const protectedSpans = [];
   const protect = (html) => {
     const idx = protectedSpans.length;
@@ -55,6 +103,7 @@ function mdInlineToHtml(s) {
   s = s.replace(/==([\s\S]+?)==/g, (_m, content) => protect(`<mark>${escapeHtml(content)}</mark>`));
   s = s.replace(/~~([\s\S]+?)~~/g, (_m, content) => protect(`<s>${escapeHtml(content)}</s>`));
   s = escapeHtml(s);
+  s = pill(s);
   return s.replace(/\x00(\d+)\x01/g, (_m, idx) => protectedSpans[parseInt(idx)]);
 }
 function visible(cell2) {
@@ -272,23 +321,46 @@ function splitRow(line) {
     s = s.slice(0, -1);
   return s.replace(/\\\|/g, "\0VTESC\0").split("|").map((c) => c.trim().replace(/\x00VTESC\x00/g, "|"));
 }
-function mdTableToSource(md) {
+function mdTableToSource(md, defaultColWidth, defaultRowHeight) {
   const lines = md.split("\n").filter((l) => l.trim() !== "");
   const rows = lines.filter((l) => !isSeparator(l)).map(splitRow);
   const grid = rows.map((r) => r.map((t2) => cell(mdInlineToHtml(t2))));
-  return serialize({ mode: "OL", rows: grid.length ? grid : blankGrid(1, 1) });
+  const safeGrid = grid.length ? grid : blankGrid(1, 1);
+  const data = { mode: "OL", rows: safeGrid };
+  if (defaultColWidth && defaultColWidth > 0)
+    data.colWidths = Array.from({ length: colCount(safeGrid) }, () => defaultColWidth);
+  if (defaultRowHeight && defaultRowHeight > 0)
+    data.rowHeights = safeGrid.map(() => defaultRowHeight);
+  return serialize(data);
+}
+function restoreTagPills(html) {
+  return html.replace(/<span\b([^>]*)>([^<]*)<\/span>/gi, (m, attrs, inner) => {
+    const style = /style\s*=\s*"([^"]*)"/i.exec(attrs)?.[1] ?? "";
+    const pillClass = /class\s*=\s*"[^"]*\bvt-tag-pill\b/i.test(attrs);
+    if (!(pillClass || /border-radius\s*:\s*999px/i.test(style)) || !/background-color\s*:/i.test(style))
+      return m;
+    return `#${inner}`;
+  });
 }
 function htmlTableToSource(html) {
   const doc = new DOMParser().parseFromString(html, "text/html");
   const table = doc.querySelector("table");
   if (!table)
     return blankSource(1, 1);
+  const tableStyle = table.getAttribute("style") ?? "";
+  const radiusM = /\bborder-radius\s*:\s*([\d.]+)px/i.exec(tableStyle);
+  const fixed = /\btable-layout\s*:\s*fixed/i.test(tableStyle);
+  const colWidths = fixed ? Array.from(table.querySelectorAll("colgroup col")).map((col) => parseInt(col.getAttribute("style") ?? "", 10) || 0) : [];
+  const style = { mode: fixed && colWidths.length ? "RC" : "OL", rows: [] };
   const rowEls = Array.from(table.querySelectorAll("tr"));
   if (rowEls.length === 0)
     return blankSource(1, 1);
   const rows = rowEls.length;
   const grid = Array.from({ length: rows }, () => []);
+  const rowHeights = [];
   rowEls.forEach((rowEl, r) => {
+    const rhM = /\bheight\s*:\s*([\d.]+)px/i.exec(rowEl.getAttribute("style") ?? "");
+    rowHeights[r] = rhM ? Math.round(parseFloat(rhM[1])) : 0;
     const cellEls = Array.from(rowEl.querySelectorAll("td, th"));
     let c = 0;
     for (const cellEl of cellEls) {
@@ -296,7 +368,27 @@ function htmlTableToSource(html) {
         c++;
       const rs = parseInt(cellEl.getAttribute("rowspan") ?? "1", 10) || 1;
       const cs = parseInt(cellEl.getAttribute("colspan") ?? "1", 10) || 1;
-      grid[r][c] = { t: cellEl.innerHTML, rs, cs };
+      const cellStyle = cellEl.getAttribute("style") ?? "";
+      const cd = { t: restoreTagPills(cellEl.innerHTML), rs, cs };
+      const bgM = /(?:^|;)\s*background(?:-color)?\s*:\s*([^;]+)/i.exec(cellStyle);
+      if (bgM && !/var\(--vt-export-border/i.test(bgM[1]))
+        cd.bg = bgM[1].trim();
+      const alignM = /(?:^|;)\s*text-align\s*:\s*(left|center|right)/i.exec(cellStyle);
+      if (alignM)
+        cd.a = alignM[1] === "center" ? "c" : alignM[1] === "right" ? "r" : "l";
+      const valignM = /(?:^|;)\s*vertical-align\s*:\s*(top|middle|bottom)/i.exec(cellStyle);
+      if (valignM)
+        cd.va = valignM[1] === "middle" ? "m" : valignM[1] === "bottom" ? "b" : "t";
+      const diagDivs = Array.from(cellEl.querySelectorAll(":scope > div")).filter((d) => /\bposition\s*:\s*absolute/.test(d.getAttribute("style") ?? ""));
+      if (diagDivs.length >= 2 && cellEl.querySelector("svg")) {
+        const topRight = diagDivs.find((d) => /\btop\s*:\s*0/.test(d.getAttribute("style") ?? ""));
+        const bottomLeft = diagDivs.find((d) => /\bbottom\s*:\s*0/.test(d.getAttribute("style") ?? ""));
+        if (topRight && bottomLeft) {
+          cd.dg = restoreTagPills(topRight.innerHTML);
+          cd.t = restoreTagPills(bottomLeft.innerHTML);
+        }
+      }
+      grid[r][c] = cd;
       for (let dr = 0; dr < rs; dr++) {
         for (let dc = 0; dc < cs; dc++) {
           if (dr === 0 && dc === 0)
@@ -322,15 +414,49 @@ function htmlTableToSource(html) {
       out.push(row[c] ?? cell());
     return out;
   });
-  return serialize({ mode: "OL", rows: full });
+  style.rows = full;
+  if (style.mode === "RC") {
+    style.colWidths = Array.from({ length: cols }, (_, c) => colWidths[c] || 120);
+    style.rowHeights = rowHeights.map((h) => h || 28);
+  }
+  return serialize(style);
 }
-function gridToHtmlTable(grid) {
+function gridToHtmlTable(grid, style = {}) {
   const cols = colCount(grid);
   if (grid.length === 0 || cols === 0)
     return "<table>\n</table>";
-  const lines = ["<table>"];
-  for (const row of grid) {
-    const tds = row.filter(visible).map((c) => {
+  const border = "1px solid #bbb";
+  const rowsTotal = grid.length;
+  const radius = style.radius && style.radius > 0 ? Math.round(style.radius) : 0;
+  const tableStyles = ["border-collapse:collapse"];
+  if (radius <= 0)
+    tableStyles.push(`border:${border}`);
+  if (style.mode === "RC" && style.colWidths?.length)
+    tableStyles.push("table-layout:fixed");
+  const tableAttr = ` style="${escapeHtml(tableStyles.join("; "))}"`;
+  const lines = [];
+  if (radius > 0) {
+    lines.push(`<div data-vt-export="1" style="${escapeHtml(`width:fit-content;max-width:100%;border:${border};border-radius:${radius}px;overflow:auto`)}">`);
+  }
+  lines.push(`<table${tableAttr}>`);
+  if (style.mode === "RC" && style.colWidths?.length) {
+    lines.push("<colgroup>" + Array.from({ length: cols }, (_, c) => {
+      const w = style.colWidths?.[c];
+      return `<col style="width:${w && w > 0 ? w : 120}px">`;
+    }).join("") + "</colgroup>");
+  }
+  for (let r = 0; r < grid.length; r++) {
+    const row = grid[r];
+    const rowH = style.mode === "RC" ? style.rowHeights?.[r] : void 0;
+    const rowAttr = rowH && rowH > 0 ? ` style="height:${rowH}px"` : "";
+    const tds = [];
+    let c0 = 0;
+    for (const c of row) {
+      const colStart = c0;
+      c0 += 1;
+      if (!visible(c))
+        continue;
+      const colEnd = colStart + Math.max(1, c.cs);
       let attrs = (c.rs > 1 ? ` rowspan="${c.rs}"` : "") + (c.cs > 1 ? ` colspan="${c.cs}"` : "");
       const styles = [];
       if (c.a)
@@ -339,13 +465,57 @@ function gridToHtmlTable(grid) {
         styles.push(`vertical-align: ${c.va === "m" ? "middle" : c.va === "b" ? "bottom" : "top"}`);
       if (c.bg)
         styles.push(`background: ${c.bg}`);
+      if (r === 0 && style.headerBg && !(grid[0] ?? []).some((x) => visible(x) && x.rs > 1)) {
+        styles.push(`background: ${style.headerBg}`);
+        if (style.headerFg)
+          styles.push(`color: ${style.headerFg}`);
+      }
+      if (r > 0 && r % 2 === 0 && style.zebraBg && !c.bg)
+        styles.push(`background: ${style.zebraBg}`);
+      const ls = style.lineStyle;
+      if (ls !== "noline" && ls !== "three" && ls !== "hline") {
+        if (radius > 0) {
+          const top = r === 0;
+          const bottom = r + Math.max(1, c.rs) >= rowsTotal;
+          const left = colStart === 0;
+          const right = colEnd >= cols;
+          styles.push(
+            `border-top:${top ? "0" : border}`,
+            `border-right:${right ? "0" : border}`,
+            `border-bottom:${bottom ? "0" : border}`,
+            `border-left:${left ? "0" : border}`
+          );
+        } else {
+          styles.push(`border:${border}`);
+        }
+      } else if (ls === "hline") {
+        styles.push("border-left:0;border-right:0");
+        if (!(radius > 0 && r === 0))
+          styles.push(`border-top:${border}`);
+      } else if (ls === "three")
+        styles.push("border:0");
+      const isDiag2 = c.dg !== void 0;
+      if (isDiag2)
+        styles.push("position:relative", "vertical-align:top");
       if (styles.length)
         attrs += ` style="${escapeHtml(styles.join("; "))}"`;
-      return `<td${attrs}>${c.t}</td>`;
-    }).join("");
-    lines.push(`<tr>${tds}</tr>`);
+      if (isDiag2) {
+        const a = cellHtmlForExport(c.dg ?? "");
+        const b = cellHtmlForExport(c.t);
+        const svg = `<svg aria-hidden="true" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none"><line x1="0" y1="0" x2="100%" y2="100%" style="stroke:#bbb;stroke-width:1"/></svg>`;
+        const za = `<div style="position:absolute;top:0;right:0;padding:0.1em 1em 0 0;text-align:right;white-space:nowrap">${a}</div>`;
+        const zb = `<div style="position:absolute;bottom:0;left:0;padding:0 0 0.1em 0.4em;text-align:left;white-space:nowrap">${b}</div>`;
+        const probe = `<div style="visibility:hidden;white-space:nowrap"><span style="display:block">${a}</span><span style="display:block">${b}</span></div>`;
+        tds.push(`<td${attrs}>${svg}${za}${zb}${probe}</td>`);
+        continue;
+      }
+      tds.push(`<td${attrs}>${cellHtmlForExport(c.t)}</td>`);
+    }
+    lines.push(`<tr${rowAttr}>${tds.join("")}</tr>`);
   }
   lines.push("</table>");
+  if (radius > 0)
+    lines.push("</div>");
   return lines.join("\n");
 }
 function escapeMdCell(t2) {
@@ -508,6 +678,18 @@ function deleteCols(grid, cols) {
     if (c >= 0 && c < colCount(grid))
       deleteCol(grid, c);
   }
+}
+function noteInsertedRows(data, at, count, defaultHeight) {
+  if (!data.rowHeights?.length)
+    return;
+  for (let i = 0; i < count; i++)
+    data.rowHeights.splice(at, 0, defaultHeight);
+}
+function noteInsertedCols(data, at, count, defaultWidth) {
+  if (!data.colWidths?.length)
+    return;
+  for (let i = 0; i < count; i++)
+    data.colWidths.splice(at, 0, defaultWidth);
 }
 function insertRowsAbove(grid, r, count) {
   for (let i = 0; i < count; i++)
@@ -2078,6 +2260,16 @@ var FillHandle = class {
     if (this.menuState)
       this.placeMenu();
   }
+  /** 问题8：编辑区可视矩形（.cm-scroller）。柄/圆点/菜单都是 body 直挂 fixed，
+   *  仅靠 z-index 仍会画在 Obsidian 标签栏/顶栏之上——必须按几何钳进编辑区矩形。 */
+  editorRect(td) {
+    const sc = td?.closest(".cm-scroller") ?? document.querySelector(".workspace-leaf.mod-active .cm-scroller") ?? null;
+    if (sc) {
+      const r = sc.getBoundingClientRect();
+      return { top: r.top, bottom: r.bottom, left: r.left, right: r.right };
+    }
+    return { top: 0, bottom: window.innerHeight, left: 0, right: window.innerWidth };
+  }
   placeHandle() {
     const a = this.anchor;
     const td = this.deps.cellTd(a.r, a.c);
@@ -2100,12 +2292,19 @@ var FillHandle = class {
       }
     }
     const S = HANDLE_SIZE;
-    this.el.style.display = `block`;
     const cs = getComputedStyle(td);
     const vgap = (parseFloat(cs.borderBottomWidth) || 0) + 4;
     const hgap = (parseFloat(cs.borderRightWidth) || 0) + 2;
-    this.el.style.left = `${Math.round(rect.right - hgap - S)}px`;
-    this.el.style.top = `${Math.round(rect.bottom - vgap - S)}px`;
+    const left = Math.round(rect.right - hgap - S);
+    const top = Math.round(rect.bottom - vgap - S);
+    const doc = this.editorRect(td);
+    if (top < doc.top || top + S > doc.bottom || left < doc.left || left + S > doc.right) {
+      this.el.style.display = `none`;
+      return;
+    }
+    this.el.style.display = `block`;
+    this.el.style.left = `${left}px`;
+    this.el.style.top = `${top}px`;
   }
   /* ---------- 拖动 ---------- */
   onHandleDown(e) {
@@ -2246,6 +2445,9 @@ var FillHandle = class {
       const hgap = (parseFloat(cs.borderRightWidth) || 0) + 2;
       const left = Math.round(rect.right - hgap - DOT_SIZE);
       const top = Math.round(rect.bottom - vgap - DOT_SIZE);
+      const doc = this.editorRect(td);
+      if (top < doc.top || top + DOT_SIZE > doc.bottom || left < doc.left || left + DOT_SIZE > doc.right)
+        continue;
       hit.style.left = `${left}px`;
       hit.style.top = `${top}px`;
       draw.style.left = `${left}px`;
@@ -2311,12 +2513,13 @@ var FillHandle = class {
     }
     const vw = window.innerWidth;
     const vh = window.innerHeight;
+    const doc = this.editorRect(this.deps.cellTd(m.cells[0]?.r ?? -1, m.cells[0]?.c ?? -1));
     let left = rect.right - mw;
-    left = Math.max(8, Math.min(left, vw - mw - 8));
+    left = Math.max(doc.left + 8, Math.min(left, Math.min(vw, doc.right) - mw - 8));
     let top = rect.bottom + 6;
-    if (top + mh > vh - 8)
+    if (top + mh > Math.min(vh, doc.bottom) - 8)
       top = rect.top - mh - 6;
-    top = Math.max(8, top);
+    top = Math.max(doc.top + 8, top);
     this.menu.style.left = `${Math.round(left)}px`;
     this.menu.style.top = `${Math.round(top)}px`;
   }
@@ -3329,8 +3532,64 @@ var HTML_PAIR_TAGS = /* @__PURE__ */ new Set([
   "q",
   "abbr"
 ]);
-var TRIGGER_RE = /[*`~=$[!<&_]/;
-var SYNTAX_INPUT_RE = /[`*_~=$[\]!<&]/;
+function isNoWrapSegEl(el) {
+  if (!(el instanceof HTMLElement) || !el.classList.contains(SEG_CLS))
+    return false;
+  if (el.dataset.kind !== "md")
+    return false;
+  const raw = el.dataset.src ?? "";
+  return /<(?:span\b[^>]*style=["'][^"']*\b(?:color|font-size)\s*[:=]|font\b|small\b|big\b|b\b|strong\b|i\b|em\b|u\b|s\b|mark\b)/i.test(raw);
+}
+var TRIGGER_RE = /[*`~=$[!<&_#]/;
+var SYNTAX_INPUT_RE = /[`*_~=$[\]!<&#]/;
+function matchPairClose(line, contentStart, tag) {
+  const lower = line.toLowerCase();
+  const name = tag.toLowerCase();
+  let depth = 1;
+  let pos = contentStart;
+  while (pos < line.length) {
+    const lt = lower.indexOf("<", pos);
+    if (lt < 0)
+      return -1;
+    if (lower.startsWith(`</${name}>`, lt)) {
+      depth -= 1;
+      const closeEnd = lt + name.length + 3;
+      if (depth === 0)
+        return closeEnd;
+      pos = closeEnd;
+      continue;
+    }
+    if (lower.startsWith(`<${name}`, lt)) {
+      const nextCh = lower[lt + name.length + 1] ?? "";
+      if (nextCh === ">") {
+        depth += 1;
+        pos = lt + name.length + 2;
+        continue;
+      }
+      if (nextCh === "/") {
+        const gt = lower.indexOf(">", lt);
+        if (gt < 0)
+          return -1;
+        pos = gt + 1;
+        continue;
+      }
+      if (/\s/.test(nextCh)) {
+        const gt = lower.indexOf(">", lt);
+        if (gt < 0)
+          return -1;
+        if (lower[gt - 1] === "/") {
+          pos = gt + 1;
+          continue;
+        }
+        depth += 1;
+        pos = gt + 1;
+        continue;
+      }
+    }
+    pos = lt + 1;
+  }
+  return -1;
+}
 function parseSegments(src) {
   const segs = [];
   let pos = 0;
@@ -3364,6 +3623,10 @@ function parseSegments(src) {
     }
     if (m = /^!\[\[([^\]\n]+)\]\]/.exec(lineRest)) {
       pushVoid("void-img", m[0]);
+      continue;
+    }
+    if (m = /^#([^\s<#][^\s<]*)/.exec(lineRest)) {
+      pushMd(m[0], 1, 0);
       continue;
     }
     if (m = /^\$\$([^$\n]+?)\$\$/.exec(lineRest)) {
@@ -3420,10 +3683,9 @@ function parseSegments(src) {
     }
     if ((m = /^<([a-zA-Z][a-zA-Z0-9]*)((?:\s[^<>]*)?)>/.exec(lineRest)) && HTML_PAIR_TAGS.has(m[1].toLowerCase())) {
       const tag = m[1];
-      const closeIdx = lineRest.toLowerCase().indexOf(`</${tag.toLowerCase()}>`, m[0].length);
-      if (closeIdx > m[0].length) {
-        const closeLen = tag.length + 3;
-        pushMd(lineRest.slice(0, closeIdx + closeLen), m[0].length, closeLen);
+      const rawLen = matchPairClose(lineRest, m[0].length, tag);
+      if (rawLen > 0) {
+        pushMd(lineRest.slice(0, rawLen), m[0].length, tag.length + 3);
         continue;
       }
     }
@@ -3455,6 +3717,9 @@ function parseSegments(src) {
 var SEG_CLS = "vt-seg";
 function isWysiwyg(td) {
   return td.dataset.vtWysiwyg === "1";
+}
+function isComposingCell(td) {
+  return tdStates.get(td)?.composing === true;
 }
 function enterWysiwyg(td, src, ctx) {
   td.dataset.vtWysiwyg = "1";
@@ -3573,6 +3838,14 @@ function renderSegContent(el, seg, ctx) {
         attachImgResize(el);
       break;
     default: {
+      if (seg.kind === "md" && seg.raw.startsWith("#")) {
+        const content = seg.raw.slice(1);
+        const c = tagColor(content);
+        const pill = el.createSpan({ cls: "vt-tag-pill", text: content });
+        pill.style.backgroundColor = c.bg;
+        pill.style.color = c.fg;
+        break;
+      }
       if (seg.kind === "md" && seg.raw.length >= 2 && seg.raw.startsWith("`") && seg.raw.endsWith("`")) {
         el.createEl("code", { cls: "vt-inline-code", text: seg.raw.slice(1, -1) });
         break;
@@ -3693,15 +3966,148 @@ function isVoidRenderEl(n) {
   return n.classList.contains(SEG_CLS) && n.dataset.view === "render" && (n.dataset.kind ?? "").startsWith("void");
 }
 function textOffsetWithin(el, target, offset) {
-  let acc = 0;
+  if (target.nodeType === Node.TEXT_NODE) {
+    let acc = 0;
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let n;
+    while (n = walker.nextNode()) {
+      if (n === target)
+        return acc + offset;
+      acc += n.textContent?.length ?? 0;
+    }
+    return acc;
+  }
+  if (target !== el && !el.contains(target)) {
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let acc = 0;
+    let n;
+    while (n = walker.nextNode())
+      acc += n.textContent?.length ?? 0;
+    return acc;
+  }
+  try {
+    const probe = document.createRange();
+    probe.selectNodeContents(el);
+    probe.setEnd(target, offset);
+    return probe.toString().length;
+  } catch {
+    let acc = 0;
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let n;
+    while (n = walker.nextNode())
+      acc += n.textContent?.length ?? 0;
+    return acc;
+  }
+}
+function skipTag(s, start) {
+  let i = start + 1;
+  let quote = "";
+  while (i < s.length) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === quote)
+        quote = "";
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ">") {
+      return i + 1;
+    }
+    i += 1;
+  }
+  return s.length;
+}
+function entityEnd(s, start) {
+  if (s[start] !== "&")
+    return -1;
+  const semi = s.indexOf(";", start);
+  if (semi <= start + 1 || semi - start > 12)
+    return -1;
+  return semi + 1;
+}
+function renderOffToContentSourceOff(content, target, snapToText = false) {
+  let render = 0;
+  let i = 0;
+  while (i < content.length) {
+    if (snapToText && render >= target)
+      return i;
+    const ch = content[i];
+    if (ch === "<") {
+      i = skipTag(content, i);
+      continue;
+    }
+    if (ch === "&") {
+      const ee = entityEnd(content, i);
+      if (ee > 0) {
+        if (render >= target)
+          return i;
+        render += 1;
+        i = ee;
+        continue;
+      }
+    }
+    if (render >= target)
+      return i;
+    render += 1;
+    i += 1;
+  }
+  return content.length;
+}
+function contentSourceOffToRenderOff(content, src) {
+  let render = 0;
+  let i = 0;
+  while (i < content.length && i < src) {
+    const ch = content[i];
+    if (ch === "<") {
+      const next = skipTag(content, i);
+      if (next > src)
+        return render;
+      i = next;
+      continue;
+    }
+    if (ch === "&") {
+      const ee = entityEnd(content, i);
+      if (ee > 0) {
+        if (ee > src)
+          return render;
+        render += 1;
+        i = ee;
+        continue;
+      }
+    }
+    render += 1;
+    i += 1;
+  }
+  return render;
+}
+function segContentSourceOffset(host, node, offset, snapToText = false) {
+  const raw = host.dataset.src ?? "";
+  const prefix = segPrefix(host);
+  const suffix = segSuffix(host);
+  const content = raw.slice(prefix, Math.max(prefix, raw.length - suffix));
+  const target = textOffsetWithin(host, node, offset);
+  if (raw.startsWith("`"))
+    return prefix + Math.min(target, content.length);
+  return prefix + renderOffToContentSourceOff(content, target, snapToText);
+}
+function renderSegDomPos(el, local) {
+  const raw = el.dataset.src ?? "";
+  const prefix = segPrefix(el);
+  const content = raw.slice(prefix, Math.max(prefix, raw.length - segSuffix(el)));
+  const contentOff = Math.max(0, Math.min(local - prefix, content.length));
+  const renderOff = raw.startsWith("`") ? contentOff : contentSourceOffToRenderOff(content, contentOff);
   const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  let acc = 0;
+  let last = null;
   let n;
   while (n = walker.nextNode()) {
-    if (n === target)
-      return acc + offset;
-    acc += n.textContent?.length ?? 0;
+    const t2 = n;
+    const len = t2.length;
+    if (acc + len >= renderOff)
+      return { node: t2, offset: Math.max(0, Math.min(renderOff - acc, len)) };
+    acc += len;
+    last = t2;
   }
-  return acc;
+  return last ? { node: last, offset: last.length } : null;
 }
 function srcOffsetWithin(el, target, offset) {
   let acc = 0;
@@ -3799,6 +4205,9 @@ function caretSourceOffset(td) {
     return s + segPrefix(loc.el);
   const prefix = segPrefix(loc.el);
   const contentLen = Math.max(0, raw.length - prefix - segSuffix(loc.el));
+  if (raw.includes("<") && loc.where === "inner") {
+    return s + segContentSourceOffset(loc.el, range.startContainer, range.startOffset);
+  }
   return s + prefix + Math.min(loc.innerF, contentLen);
 }
 function segPrefix(el) {
@@ -3818,13 +4227,13 @@ function selectionSourceRange(td) {
   const range = sel.getRangeAt(0);
   if (range.collapsed || !td.contains(range.startContainer) || !td.contains(range.endContainer))
     return null;
-  const a = rangeOffset(td, range.startContainer, range.startOffset);
-  const b = rangeOffset(td, range.endContainer, range.endOffset);
+  const a = rangeOffset(td, range.startContainer, range.startOffset, true);
+  const b = rangeOffset(td, range.endContainer, range.endOffset, true);
   if (a == null || b == null)
     return null;
   return { a: Math.min(a, b), b: Math.max(a, b) };
 }
-function rangeOffset(td, node, offset) {
+function rangeOffset(td, node, offset, snapToText = false) {
   const tmp = document.createRange();
   try {
     tmp.selectNodeContents(td);
@@ -3842,6 +4251,9 @@ function rangeOffset(td, node, offset) {
     const s = parseInt(host.dataset.s ?? "0", 10);
     if (host.dataset.view === "src")
       return s + srcOffsetWithin(host, node, offset);
+    if (host.dataset.kind === "md" && (host.dataset.src ?? "").includes("<")) {
+      return s + segContentSourceOffset(host, node, offset, snapToText);
+    }
     const f = textOffsetWithin(host, node, offset);
     const raw = host.dataset.src ?? "";
     const prefix = segPrefix(host);
@@ -3908,6 +4320,8 @@ function placeCaretAtSourceOffset(td, off) {
   const segs = segEls(td);
   const sel = window.getSelection();
   if (!sel)
+    return;
+  if (!td.isConnected)
     return;
   swallowFakeSpaceAtBlockEnd(td, off);
   const range = document.createRange();
@@ -3995,6 +4409,16 @@ function placeCaretAtSourceOffset(td, off) {
         }
       }
       try {
+        if (local > 0 && local < e - s && (el.dataset.src ?? "").includes("<")) {
+          const pos = renderSegDomPos(el, local);
+          if (pos) {
+            range.setStart(pos.node, pos.offset);
+            range.collapse(true);
+            sel.removeAllRanges();
+            sel.addRange(range);
+            return;
+          }
+        }
         if (local <= 0) {
           range.setStartBefore(el);
         } else {
@@ -4028,6 +4452,8 @@ function srcDomPos(el, local) {
   return last ? { node: last, offset: last.textContent?.length ?? 0 } : null;
 }
 function setRangeAtSourceOffsets(td, a, b) {
+  if (!td.isConnected)
+    return;
   placeCaretAtSourceOffset(td, a);
   const sel = window.getSelection();
   if (!sel || sel.rangeCount === 0)
@@ -4061,6 +4487,14 @@ function placeCaretInto(range, td, off) {
       const local = Math.max(0, Math.min(off - s, e - s));
       if (el.dataset.view === "src") {
         const pos = srcDomPos(el, local);
+        if (pos) {
+          range.setStart(pos.node, pos.offset);
+          range.collapse(true);
+          return;
+        }
+      }
+      if (el.dataset.view === "render" && local > 0 && local < e - s && (el.dataset.src ?? "").includes("<")) {
+        const pos = renderSegDomPos(el, local);
         if (pos) {
           range.setStart(pos.node, pos.offset);
           range.collapse(true);
@@ -4116,6 +4550,13 @@ function execCellCommand(td) {
   }
   return true;
 }
+function notifyInput(td, st) {
+  if (st.composing)
+    return;
+  if (!isWysiwyg(td))
+    return;
+  st.ctx.onInput?.();
+}
 function attachWysiwyg(td, ctx) {
   if (tdStates.has(td))
     return;
@@ -4162,6 +4603,7 @@ function attachWysiwyg(td, ctx) {
       window.setTimeout(fixColonCaret, 800);
     }
     scheduleRebuild(td, st, false);
+    notifyInput(td, st);
   });
   const healStuckComposing = (ie) => {
     if (!st.composing)
@@ -4175,6 +4617,11 @@ function attachWysiwyg(td, ctx) {
   td.addEventListener("keydown", (e) => {
     if (!isWysiwyg(td) || st.editing)
       return;
+    if (!td.isConnected && detachedKeySink.push(e)) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
     if (!st.undoing && (e.key.length === 1 || e.key === "Backspace" || e.key === "Delete" || e.key === "Enter")) {
       const srcU = projectSource(td);
       const top = st.undoStack[st.undoStack.length - 1];
@@ -4274,6 +4721,20 @@ function attachWysiwyg(td, ctx) {
       if (sel && sel.rangeCount) {
         const range0 = sel.getRangeAt(0);
         const loc = locateStart(td, range0);
+        if (st.ctx.noColorFontWrapper && loc.el && isNoWrapSegEl(loc.el) && loc.where === "inner") {
+          e.preventDefault();
+          const s = parseInt(loc.el.dataset.s ?? "0", 10);
+          const eS = parseInt(loc.el.dataset.e ?? "0", 10);
+          const contentLen = eS - s - segPrefix(loc.el) - segSuffix(loc.el);
+          if (loc.innerF >= contentLen && /^\s$/.test(ie.data)) {
+            programEdit(td, st, eS, eS, ie.data);
+          } else {
+            const inner = segContentSourceOffset(loc.el, range0.startContainer, range0.startOffset);
+            const off = s + Math.min(inner, eS - parseInt(loc.el.dataset.suffix ?? "0", 10));
+            programEdit(td, st, off, off, ie.data);
+          }
+          return;
+        }
         if (loc.el && loc.el.dataset.view === "render" && loc.kind !== "text") {
           e.preventDefault();
           const s = parseInt(loc.el.dataset.s ?? "0", 10);
@@ -4297,6 +4758,48 @@ function attachWysiwyg(td, ctx) {
     } else if (ie.inputType === "deleteContentBackward" || ie.inputType === "deleteContentForward") {
       if (window.getSelection()?.rangeCount) {
         const locD = locateStart(td, window.getSelection().getRangeAt(0));
+        if (st.ctx.noColorFontWrapper && locD.el && isNoWrapSegEl(locD.el)) {
+          const sD = parseInt(locD.el.dataset.s ?? "0", 10);
+          const eD = parseInt(locD.el.dataset.e ?? "0", 10);
+          const plD = segPrefix(locD.el);
+          const slD = segSuffix(locD.el);
+          const contentLen = eD - sD - plD - slD;
+          const rangeD = window.getSelection().getRangeAt(0);
+          if (!rangeD.collapsed && locD.where === "inner") {
+            const rr = selectionSourceRange(td);
+            const from = rr ? Math.max(rr.a, sD + plD) : sD + plD;
+            const to = rr ? Math.min(rr.b, eD - slD) : eD - slD;
+            if (from < to) {
+              e.preventDefault();
+              programEdit(td, st, from, to, "");
+              return;
+            }
+          }
+          if (locD.where === "inner") {
+            e.preventDefault();
+            const inner = segContentSourceOffset(locD.el, rangeD.startContainer, rangeD.startOffset);
+            const innerOff = sD + Math.min(inner, eD - slD);
+            if (ie.inputType === "deleteContentBackward") {
+              if (locD.innerF <= 1 && contentLen > 0) {
+                programEdit(td, st, sD, eD, "");
+              } else {
+                programEdit(td, st, Math.max(sD + plD, innerOff - 1), innerOff, "");
+              }
+            } else {
+              if (locD.innerF >= contentLen - 1 && contentLen > 0) {
+                programEdit(td, st, sD, eD, "");
+              } else {
+                programEdit(td, st, innerOff, Math.min(eD - slD, innerOff + 1), "");
+              }
+            }
+            return;
+          }
+          if (locD.where === "front" && ie.inputType === "deleteContentBackward" && sD > 0) {
+            e.preventDefault();
+            programEdit(td, st, sD - 1, sD, "");
+            return;
+          }
+        }
         if (locD.el && locD.el.dataset.view === "render" && locD.kind !== "text") {
           const sD = parseInt(locD.el.dataset.s ?? "0", 10);
           const eD = parseInt(locD.el.dataset.e ?? "0", 10);
@@ -4376,6 +4879,7 @@ function attachWysiwyg(td, ctx) {
         return;
       }
       if (SYNTAX_INPUT_RE.test(ie.data)) {
+        notifyInput(td, st);
         scheduleRebuild(td, st);
         return;
       }
@@ -4386,6 +4890,7 @@ function attachWysiwyg(td, ctx) {
       }
       const seg = segAtOffset(td, off);
       if (!seg) {
+        notifyInput(td, st);
         scheduleRebuild(td, st);
         return;
       }
@@ -4393,6 +4898,7 @@ function attachWysiwyg(td, ctx) {
       const e2 = parseInt(seg.dataset.e ?? "0", 10);
       if (off <= s || off >= e2)
         scheduleRebuild(td, st);
+      notifyInput(td, st);
       return;
     }
     if (ie.inputType === "historyUndo" || ie.inputType === "historyRedo") {
@@ -4559,15 +5065,17 @@ function onSelectionChange(td, st) {
     return;
   }
   st.lastSrcSeg = cur.dataset.view === "src" ? cur : null;
-  if (shouldReveal(loc)) {
+  if (shouldReveal(loc, st.ctx)) {
     revealSeg(td, st, cur, loc);
   } else {
     hugReveal(td, st, adj);
   }
   st.lastLoc = cur ? { el: cur, where: loc.where, innerF: loc.innerF } : null;
 }
-function shouldReveal(loc) {
+function shouldReveal(loc, ctx) {
   if (!loc.el || loc.kind === "text")
+    return false;
+  if (ctx?.noColorFontWrapper && isNoWrapSegEl(loc.el))
     return false;
   if (loc.el.dataset.view === "src")
     return false;
@@ -4612,7 +5120,7 @@ function caretNeighborSegs(td, range) {
 }
 function hugReveal(td, st, segs) {
   for (const el of segs) {
-    if (el.dataset.view === "render" && el.dataset.kind !== "text") {
+    if (el.dataset.view === "render" && el.dataset.kind !== "text" && !(st.ctx.noColorFontWrapper && isNoWrapSegEl(el))) {
       setSegSource(el, el.dataset.src ?? "");
       st.hugged.add(el);
     }
@@ -4650,12 +5158,13 @@ function revealSeg(td, st, el, loc) {
   else {
     const prefix = segPrefix(el);
     const contentLen = Math.max(0, raw.length - prefix - segSuffix(el));
+    const inner = raw.includes("<") && !raw.startsWith("`") ? renderOffToContentSourceOff(raw.slice(prefix, Math.max(prefix, raw.length - segSuffix(el))), loc.innerF) : loc.innerF;
     if (loc.innerF <= 0)
       target = s + prefix;
     else if (loc.innerF >= contentLen)
       target = e;
     else
-      target = s + prefix + loc.innerF;
+      target = s + prefix + inner;
   }
   setSegSource(el, raw);
   st.lastSrcSeg = el;
@@ -4675,7 +5184,7 @@ function revealSegmentsInRange(td, st, range) {
     if (e <= lo || s >= hi)
       continue;
     const kind = el.dataset.kind;
-    if (el.dataset.view !== "src" && kind !== "text") {
+    if (el.dataset.view !== "src" && kind !== "text" && !(st.ctx.noColorFontWrapper && isNoWrapSegEl(el))) {
       setSegSource(el, el.dataset.src ?? "");
       touched = true;
     }
@@ -4836,6 +5345,10 @@ function settleCaretAfterEdit(td, st, caretAt) {
   if (!sel || !sel.rangeCount)
     return;
   const loc = locateStart(td, sel.getRangeAt(0));
+  if (st.ctx.noColorFontWrapper && loc.el && isNoWrapSegEl(loc.el)) {
+    st.lastSrcSeg = null;
+    return;
+  }
   if (loc.el && loc.el.dataset.view === "render" && loc.kind !== "text" && caretAt != null) {
     const s2 = parseInt(loc.el.dataset.s ?? "0", 10);
     const e2 = parseInt(loc.el.dataset.e ?? "0", 10);
@@ -4846,7 +5359,9 @@ function settleCaretAfterEdit(td, st, caretAt) {
       return;
     }
   }
-  if (shouldReveal(loc)) {
+  if (st.ctx.noColorFontWrapper && loc.el && isNoWrapSegEl(loc.el)) {
+    st.lastSrcSeg = null;
+  } else if (shouldReveal(loc, st.ctx)) {
     revealSeg(td, st, loc.el, loc);
   } else {
     st.lastSrcSeg = loc.el && loc.el.dataset.view === "src" ? loc.el : null;
@@ -4863,11 +5378,12 @@ function scheduleRebuild(td, st, trustSnapshot = true, caretOverride) {
   st.queuedCaret = snap;
   window.setTimeout(() => {
     rebuildQueued = false;
-    if (!isWysiwyg(td))
+    if (!isWysiwyg(td) || !td.isConnected)
       return;
     if (st.composing)
       return;
     rebuild(td, st, st.queuedCaret);
+    notifyInput(td, st);
   }, 0);
 }
 function promoteTailNewlines(td, src) {
@@ -4951,6 +5467,54 @@ function programEdit(td, st, delFrom, delTo, insert) {
     settleCaretAfterEdit(td, st, caret);
   } finally {
     st.editing = false;
+  }
+  notifyInput(td, st);
+}
+var detachedKeySink = { push: () => false };
+function replayKeys(td, keys) {
+  const st = tdStates.get(td);
+  if (!st || !isWysiwyg(td))
+    return;
+  for (const key of keys) {
+    if (!isWysiwyg(td) || st.editing || st.composing)
+      break;
+    if (key.length === 1) {
+      programEdit(td, st, null, null, key);
+      continue;
+    }
+    const sel = window.getSelection();
+    const r = sel && sel.rangeCount ? sel.getRangeAt(0) : null;
+    if (!r || !td.contains(r.startContainer))
+      break;
+    if (!r.collapsed) {
+      const rr = selectionSourceRange(td);
+      if (rr)
+        programEdit(td, st, rr.a, rr.b, "");
+      continue;
+    }
+    if (key === "Enter") {
+      const off = caretSourceOffset(td);
+      if (off != null)
+        programEdit(td, st, off, off, "<br>");
+      continue;
+    }
+    if (key !== "Backspace" && key !== "Delete")
+      continue;
+    if (r.startContainer.nodeType !== Node.TEXT_NODE)
+      continue;
+    const t2 = r.startContainer;
+    const at = r.startOffset;
+    if (key === "Backspace" ? at <= 0 : at >= t2.length)
+      continue;
+    const cut = key === "Backspace" ? at - 1 : at;
+    t2.deleteData(cut, 1);
+    const nr = document.createRange();
+    nr.setStart(t2, cut);
+    nr.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(nr);
+    const inputType = key === "Backspace" ? "deleteContentBackward" : "deleteContentForward";
+    td.dispatchEvent(typeof InputEvent === "function" ? new InputEvent("input", { inputType, bubbles: true }) : Object.assign(new Event("input", { bubbles: true }), { inputType }));
   }
 }
 function handleCopyCut(td, st, e, type) {
@@ -5144,7 +5708,7 @@ function setupHsScrollBar(wrap, barEl) {
     wrap.scrollLeft = ratio * maxScroll;
   });
 }
-function bindRcResizeHandles(table, data, editing, onUpdate, enabled = true) {
+function bindRcResizeHandles(table, data, editing, onUpdate, enabled = true, minWidth = 40, minHeight = 24) {
   const wrap = table.closest(".vt-table-wrap");
   if (!wrap)
     return;
@@ -5235,7 +5799,7 @@ function bindRcResizeHandles(table, data, editing, onUpdate, enabled = true) {
       } catch {
       }
       const onMove = (ev) => {
-        const newW = Math.max(40, Math.round(startW + (ev.clientX - startX)));
+        const newW = Math.max(minWidth, Math.round(startW + (ev.clientX - startX)));
         data.colWidths[c] = newW;
         const colgroup = table.querySelector("colgroup");
         const col = colgroup?.children[c];
@@ -5291,7 +5855,7 @@ function bindRcResizeHandles(table, data, editing, onUpdate, enabled = true) {
       } catch {
       }
       const onMove = (ev) => {
-        const newH = Math.max(24, Math.round(startH + (ev.clientY - startY)));
+        const newH = Math.max(minHeight, Math.round(startH + (ev.clientY - startY)));
         data.rowHeights[r] = newH;
         tr.style.height = `${newH}px`;
         tr.querySelectorAll("td").forEach((td) => {
@@ -5380,14 +5944,14 @@ function bindRcResizeHandles(table, data, editing, onUpdate, enabled = true) {
     const startY = e.clientY;
     const applyPreview = (dx, dy) => {
       for (let c = 0; c < cols; c++) {
-        const w = Math.max(40, Math.round(startWs[c] + dx / cols));
+        const w = Math.max(minWidth, Math.round(startWs[c] + dx / cols));
         data.colWidths[c] = w;
         const col = colgroup?.children[c];
         if (col)
           col.style.width = `${w}px`;
       }
       rows.forEach((tr, r) => {
-        const h = Math.max(24, Math.round(startHs[r] + dy / rows.length));
+        const h = Math.max(minHeight, Math.round(startHs[r] + dy / rows.length));
         data.rowHeights[r] = h;
         tr.style.height = `${h}px`;
         tr.querySelectorAll("td").forEach((td) => {
@@ -5449,6 +6013,18 @@ function scheduleMathRender(root) {
   });
 }
 var activeController = null;
+var liveControllers = /* @__PURE__ */ new Set();
+function flushAllTableControllers() {
+  for (const ctrl of liveControllers)
+    ctrl.flushCommit();
+}
+var editingRegistry = /* @__PURE__ */ new Set();
+function deactivateOtherTables(owner) {
+  for (const entry of editingRegistry) {
+    if (entry.owner !== owner)
+      entry.deactivate();
+  }
+}
 var appearanceRegistry = /* @__PURE__ */ new Map();
 function refreshAllTableAppearance() {
   for (const [host, refresh] of appearanceRegistry) {
@@ -5561,9 +6137,69 @@ var pendingFocusRestore = null;
 var pendingSelectionRestore = null;
 var renderSeq = 0;
 var normSourceForRestore = (s) => s.replace(/\r\n/g, "\n").trimEnd();
+var hostInstances = /* @__PURE__ */ new WeakMap();
+var CLEAN_SKIP_MS = 1e3;
+var sameSource = (a, b) => a === b || normSourceForRestore(a) === normSourceForRestore(b);
+var focusRestoreArmed = false;
+var focusRestoreArmTimer = null;
+var pendingKeys = [];
+var disarmFocusRestore = () => {
+  focusRestoreArmed = false;
+  pendingKeys.length = 0;
+  if (focusRestoreArmTimer !== null) {
+    window.clearTimeout(focusRestoreArmTimer);
+    focusRestoreArmTimer = null;
+  }
+};
+var armFocusRestore = () => {
+  focusRestoreArmed = true;
+  if (focusRestoreArmTimer !== null)
+    window.clearTimeout(focusRestoreArmTimer);
+  focusRestoreArmTimer = window.setTimeout(disarmFocusRestore, 1500);
+};
+var focusNetInstalled = false;
+var netCapture = (e) => {
+  if (!focusRestoreArmed || e.isComposing)
+    return false;
+  const k = e.key;
+  const printable = k.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey;
+  if (!printable && k !== "Backspace" && k !== "Delete" && k !== "Enter")
+    return false;
+  if (pendingKeys.length < 32)
+    pendingKeys.push(k);
+  return true;
+};
+var installFocusNet = () => {
+  if (focusNetInstalled)
+    return;
+  focusNetInstalled = true;
+  document.addEventListener("keydown", (e) => {
+    if (document.activeElement !== document.body)
+      return;
+    if (netCapture(e)) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
+  detachedKeySink.push = netCapture;
+  document.addEventListener("pointerdown", () => {
+    if (focusRestoreArmed)
+      disarmFocusRestore();
+  }, true);
+};
+var flushPendingKeys = (td) => {
+  if (!focusRestoreArmed && !pendingKeys.length)
+    return;
+  const keys = pendingKeys.splice(0, pendingKeys.length);
+  disarmFocusRestore();
+  if (keys.length)
+    replayKeys(td, keys);
+};
 var lastTableFocus = null;
 var lastOutsidePointerAt = 0;
 function isStealLikeFocus(dest, tableHost) {
+  if (document.body.dataset.vtPopupOpen === "1" && dest?.closest?.(".vt-c-strip, .vt-a-strip"))
+    return false;
   if (!dest || dest === document.body)
     return true;
   if (tableHost.contains(dest))
@@ -5678,6 +6314,39 @@ function preserveVisualSnapshot(el) {
   window.setTimeout(() => clearVisualSnapshot(el), 600);
 }
 function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, onCommit, onConvertToMd, onConvertToHtml, onExitTable, onPickColor, onOpenLink, obsidianCommand, onConvertToChart) {
+  installFocusNet();
+  let builtFromHandover = false;
+  {
+    const inst = hostInstances.get(el);
+    if (inst?.clean && Date.now() - inst.clean.at < CLEAN_SKIP_MS && el.isConnected && inst.live() && sameSource(inst.clean.source, source)) {
+      pendingFocusRestore = null;
+      disarmFocusRestore();
+      inst.refresh();
+      return;
+    }
+    if (inst) {
+      const newest = inst.takeOver(source);
+      if (hostInstances.get(el) !== inst)
+        return;
+      if (newest != null) {
+        source = newest;
+        builtFromHandover = true;
+      } else if (inst.handedOver != null && sameSource(inst.handedOver, source))
+        builtFromHandover = true;
+    }
+  }
+  let pendingDirty = false;
+  let lastCommittedSource = source;
+  {
+    const rawCommit = onCommit;
+    onCommit = (out) => {
+      pendingDirty = false;
+      lastCommittedSource = out;
+      if (pendingFocusRestore)
+        armFocusRestore();
+      rawCommit(out);
+    };
+  }
   const renderStart = Date.now();
   const renderId = ++renderSeq;
   let reviveRC = null;
@@ -5688,8 +6357,19 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
       if (td0) {
         const r0 = parseInt(td0.dataset.vtR ?? "-1", 10);
         const c0 = parseInt(td0.dataset.vtC ?? "-1", 10);
-        if (r0 >= 0 && c0 >= 0)
-          reviveRC = { r: r0, c: c0 };
+        if (r0 >= 0 && c0 >= 0) {
+          reviveRC = { r: r0, c: c0, off: null, end: null };
+          if (isWysiwyg(td0)) {
+            const sr0 = selectionSourceRange(td0);
+            if (sr0)
+              reviveRC = { r: r0, c: c0, off: sr0.a, end: sr0.b };
+            else {
+              const off0 = caretTextOffsetInTd(td0);
+              if (off0 != null)
+                reviveRC = { r: r0, c: c0, off: off0, end: null };
+            }
+          }
+        }
       }
     }
   }
@@ -5760,22 +6440,101 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
   const hsTrack = hsBar.createDiv({ cls: "vt-hs-track" });
   hsTrack.createDiv({ cls: "vt-hs-thumb" });
   setupHsScrollBar(wrap, hsBar);
+  if (settings.enableMiddleDragScroll) {
+    let midPan = null;
+    wrap.addEventListener("pointerdown", (e) => {
+      if (e.button !== 1)
+        return;
+      e.preventDefault();
+      midPan = { x: e.clientX, left: wrap.scrollLeft };
+      wrap.addClass("vt-mid-panning");
+      try {
+        wrap.setPointerCapture(e.pointerId);
+      } catch {
+      }
+    });
+    wrap.addEventListener("pointermove", (e) => {
+      if (!midPan)
+        return;
+      e.preventDefault();
+      wrap.scrollLeft = midPan.left - (e.clientX - midPan.x);
+    });
+    const endMidPan = (e) => {
+      if (!midPan)
+        return;
+      midPan = null;
+      wrap.removeClass("vt-mid-panning");
+      try {
+        wrap.releasePointerCapture(e.pointerId);
+      } catch {
+      }
+    };
+    wrap.addEventListener("pointerup", endMidPan);
+    wrap.addEventListener("pointercancel", endMidPan);
+    wrap.addEventListener("auxclick", (e) => {
+      if (e.button === 1)
+        e.preventDefault();
+    });
+  }
   const cellMap = [];
   let focusedR = 0;
   let focusedC = 0;
   let editing = false;
   let lastCaretRC = null;
   let lastCaretOffset = null;
+  let lastCaretEnd = null;
+  const toolbarAnchorCell = () => {
+    if (document.body.dataset.vtPopupOpen !== "1")
+      return null;
+    const ae = document.activeElement;
+    if (!(ae instanceof HTMLElement) || !ae.closest(".vt-c-strip, .vt-a-strip"))
+      return null;
+    const tc = toolbar.cellEl;
+    return tc && tc.matches("td") && table.contains(tc) ? tc : null;
+  };
+  const captureCaret = (active) => {
+    if (isWysiwyg(active)) {
+      const sr = selectionSourceRange(active);
+      if (sr)
+        return { off: sr.a, end: sr.b };
+      const off = caretSourceOffset(active);
+      if (off != null)
+        return { off, end: null };
+    } else {
+      const off = caretTextOffsetInTd(active);
+      if (off != null)
+        return { off, end: null };
+    }
+    if (toolbarAnchorCell() === active) {
+      const ss = toolbar.getSavedSel();
+      if (ss)
+        return { off: ss.a, end: ss.b > ss.a ? ss.b : null };
+    }
+    return null;
+  };
+  const syncTableFocusCaret = (rr, cc) => {
+    const f = lastTableFocus;
+    if (f && f.host === el && f.r === rr && f.c === cc) {
+      f.off = lastCaretOffset;
+      f.end = lastCaretEnd;
+    }
+  };
   const flushActiveCell = () => {
-    const active = document.activeElement;
-    if (!active?.matches("td") || !table.contains(active))
-      return;
+    let active = document.activeElement;
+    if (!active?.matches("td") || !table.contains(active)) {
+      active = toolbarAnchorCell();
+      if (!active || !isWysiwyg(active))
+        return;
+    }
     const rr = parseInt(active.dataset.vtR ?? "-1", 10);
     const cc = parseInt(active.dataset.vtC ?? "-1", 10);
     if (rr < 0 || cc < 0)
       return;
     lastCaretRC = { r: rr, c: cc };
-    lastCaretOffset = isWysiwyg(active) ? caretSourceOffset(active) : caretTextOffsetInTd(active);
+    const cap = captureCaret(active);
+    lastCaretOffset = cap?.off ?? null;
+    lastCaretEnd = cap?.end ?? null;
+    syncTableFocusCaret(rr, cc);
     const html = normalizeCellHtml(stripRcHandles(isWysiwyg(active) ? projectSource(active) : active.innerHTML));
     grid[rr][cc].t = normalizeCellNewlines(html);
   };
@@ -5784,12 +6543,24 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
     commit();
     onOpenLink(link);
   };
-  let pendingDirty = false;
   const flushCommit = () => {
-    if (!table.isConnected)
-      return;
-    flushActiveCell();
-    flushDiagZone();
+    flushInputCommit();
+    if (table.isConnected) {
+      projectActiveCellNow();
+      flushActiveCell();
+      flushDiagZone();
+    } else if (document.activeElement instanceof HTMLElement && document.activeElement.matches("td")) {
+      const active = document.activeElement;
+      const rr = parseInt(active.dataset.vtR ?? "-1", 10);
+      const cc = parseInt(active.dataset.vtC ?? "-1", 10);
+      if (rr >= 0 && cc >= 0 && grid[rr]?.[cc]) {
+        const html = normalizeCellNewlines(normalizeCellHtml(stripRcHandles(isWysiwyg(active) ? projectSource(active) : active.innerHTML)));
+        if (grid[rr][cc].t !== html) {
+          grid[rr][cc].t = html;
+          pendingDirty = true;
+        }
+      }
+    }
     if (pendingDirty) {
       pendingDirty = false;
       commit();
@@ -5817,12 +6588,83 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
   const commit = (keepFocus = false, caretAtEnd3 = false) => {
     if (keepFocus) {
       const sameCell = lastCaretRC?.r === focusedR && lastCaretRC?.c === focusedC && lastCaretOffset != null;
-      pendingFocusRestore = { r: focusedR, c: focusedC, caretAtEnd: caretAtEnd3, textOffset: sameCell ? lastCaretOffset : null };
+      pendingFocusRestore = {
+        r: focusedR,
+        c: focusedC,
+        caretAtEnd: caretAtEnd3,
+        textOffset: sameCell ? lastCaretOffset : null,
+        textOffsetEnd: sameCell ? lastCaretEnd : null
+      };
     }
-    onCommit(serialize(data));
+    const out = serialize(data);
+    lastCommittedSource = out;
+    onCommit(out);
+  };
+  const projectActiveCellNow = () => {
+    let active = document.activeElement;
+    if (!active?.matches("td") || !table.contains(active)) {
+      active = toolbarAnchorCell();
+      if (!active || !isWysiwyg(active))
+        return;
+    }
+    const rr = parseInt(active.dataset.vtR ?? "-1", 10);
+    const cc = parseInt(active.dataset.vtC ?? "-1", 10);
+    if (rr < 0 || cc < 0 || !grid[rr]?.[cc])
+      return;
+    lastCaretRC = { r: rr, c: cc };
+    const cap = captureCaret(active);
+    lastCaretOffset = cap?.off ?? null;
+    lastCaretEnd = cap?.end ?? null;
+    syncTableFocusCaret(rr, cc);
+    const html = normalizeCellNewlines(normalizeCellHtml(stripRcHandles(isWysiwyg(active) ? projectSource(active) : active.innerHTML)));
+    if (grid[rr][cc].t !== html) {
+      grid[rr][cc].t = html;
+      pendingDirty = true;
+    }
+  };
+  const INPUT_COMMIT_IDLE_MS = 300;
+  const INPUT_COMMIT_MAX_WAIT_MS = 1e3;
+  let inputCommitTimer = null;
+  let inputCommitFirstAt = 0;
+  const flushInputCommit = () => {
+    if (inputCommitTimer != null) {
+      window.clearTimeout(inputCommitTimer);
+      inputCommitTimer = null;
+    }
+    inputCommitFirstAt = 0;
+    if (!table.isConnected)
+      return;
+    const ae = document.activeElement;
+    if (ae instanceof HTMLElement && ae.matches("td") && isComposingCell(ae))
+      return;
+    projectActiveCellNow();
+    const next = serialize(data);
+    if (next === lastCommittedSource) {
+      pendingDirty = false;
+      return;
+    }
+    pendingDirty = false;
+    markClean(next);
+    commit(true);
+  };
+  const queueInputCommit = () => {
+    projectActiveCellNow();
+    const now = Date.now();
+    if (inputCommitFirstAt === 0)
+      inputCommitFirstAt = now;
+    if (now - inputCommitFirstAt >= INPUT_COMMIT_MAX_WAIT_MS) {
+      flushInputCommit();
+      return;
+    }
+    if (inputCommitTimer != null)
+      window.clearTimeout(inputCommitTimer);
+    inputCommitTimer = window.setTimeout(() => {
+      inputCommitTimer = null;
+      flushInputCommit();
+    }, INPUT_COMMIT_IDLE_MS);
   };
   const applyFocusRestore = (dr, dc, resetCaret) => {
-    if (!table.contains(document.activeElement)) {
+    if (!table.contains(document.activeElement) && !toolbarAnchorCell()) {
       pendingFocusRestore = null;
       return;
     }
@@ -5831,7 +6673,8 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
       r: focusedR + dr,
       c: focusedC + dc,
       caretAtEnd: false,
-      textOffset: sameCell ? lastCaretOffset : null
+      textOffset: sameCell ? lastCaretOffset : null,
+      textOffsetEnd: sameCell ? lastCaretEnd : null
     };
   };
   const shiftRestore = (deltasR, deltasC, resetCaret = false) => {
@@ -5867,7 +6710,7 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
       pendingFocusRestore = { r: focusedR, c: focusedC, caretAtEnd: false };
       flushActiveCell();
       onCommit(serialize(data));
-    }, settings.enableRcScale);
+    }, settings.enableRcScale, settings.rcMinColWidth, settings.rcMinRowHeight);
     bindRowColDrag(table, data, wrap, editing, {
       getFocused: () => ({ r: focusedR, c: focusedC }),
       selectCells: (rects, additive) => {
@@ -5896,7 +6739,7 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
     sel.removeAllRanges();
     sel.addRange(range);
   };
-  const focusCell = (r, c, caretAtEnd3 = false, textOffset = null) => {
+  const focusCell = (r, c, caretAtEnd3 = false, textOffset = null, textOffsetEnd = null) => {
     if (r < 0 || r >= grid.length || c < 0 || c >= (grid[0]?.length ?? 0))
       return false;
     if (!visible(grid[r][c]))
@@ -5910,12 +6753,21 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
     if (isDiag(grid[r][c]))
       return true;
     const place = () => {
-      if (textOffset != null)
+      if (textOffset != null && textOffsetEnd != null && textOffsetEnd > textOffset && isWysiwyg(td)) {
+        setRangeAtSourceOffsets(td, textOffset, textOffsetEnd);
+      } else if (textOffset != null)
         placeCaretAtTextOffset(td, textOffset);
       else
         placeCaret(td, caretAtEnd3);
     };
     place();
+    {
+      const f = lastTableFocus;
+      if (f && f.host === el && f.r === r && f.c === c) {
+        f.off = textOffset ?? null;
+        f.end = textOffsetEnd ?? null;
+      }
+    }
     if (import_obsidian4.Platform.isIosApp) {
       window.requestAnimationFrame(() => {
         if (td.isConnected && document.activeElement === td)
@@ -5963,6 +6815,7 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
     if (!table.closest(".cm-editor"))
       return;
     const wasEditing = editing;
+    deactivateOtherTables(el);
     editing = true;
     el.addClass("vt-editing");
     applyTableStyle();
@@ -5984,6 +6837,26 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
     if (activeController?.moveCell === controller.moveCell)
       activeController = null;
   };
+  const registryEntry = {
+    owner: el,
+    deactivate: () => {
+      if (!editing)
+        return;
+      hideEditingUi();
+      const tc = toolbar.cellEl;
+      if (!tc || table.contains(tc))
+        toolbar.hide();
+    }
+  };
+  editingRegistry.add(registryEntry);
+  const registryObserver = new ResizeObserver(() => {
+    if (!el.isConnected) {
+      editingRegistry.delete(registryEntry);
+      liveControllers.delete(controller);
+      registryObserver.disconnect();
+    }
+  });
+  registryObserver.observe(el);
   let clampRaf = null;
   let clampLast = 0;
   const stopScrollClamp = () => {
@@ -6077,12 +6950,72 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
     syncFillHandle();
     sortBar.sync();
     refreshRowColDrag();
+    if (selRects.length)
+      ensureSelectionBar();
   };
   const clearSelection = () => {
+    const had = selRects.length > 0;
     selRects = [];
     selGesture = null;
     pendingSelectionRestore = null;
     renderSel();
+    if (had && editing && !table.contains(document.activeElement)) {
+      toolbar.hide();
+      hideEditingUi();
+    }
+  };
+  const commitKeepingSelection = () => {
+    if (selRects.length && !pendingSelectionRestore) {
+      const now = Date.now();
+      pendingSelectionRestore = {
+        rects: selRects.slice(),
+        source: serialize(data),
+        path: sourcePath,
+        at: now,
+        expires: now + 6e4
+      };
+    }
+    commit();
+  };
+  let popupSettleTimer = null;
+  const schedulePopupSettle = (td, r, c) => {
+    if (popupSettleTimer !== null)
+      window.clearTimeout(popupSettleTimer);
+    const tick = () => {
+      popupSettleTimer = null;
+      if (!table.isConnected)
+        return;
+      if (document.body.dataset.vtPopupOpen === "1") {
+        popupSettleTimer = window.setTimeout(tick, 150);
+        return;
+      }
+      if (table.contains(document.activeElement))
+        return;
+      if (lastTableFocus?.host === el)
+        lastTableFocus = null;
+      if (pendingDirty) {
+        pendingDirty = false;
+        const out = serialize(data);
+        if (out !== lastCommittedSource) {
+          lastCommittedSource = out;
+          onCommit(out);
+        }
+      }
+      if (!table.isConnected || table.contains(document.activeElement))
+        return;
+      const cell2 = grid[r]?.[c];
+      if (cell2 && isWysiwyg(td)) {
+        exitWysiwyg(td);
+        populateCell(td, cell2.t, grid, sourcePath, resolveImage, onTodoToggle(r, c), handleOpenLink);
+        td.dataset.vtView = "view";
+        scheduleMathRender(td);
+      }
+      if (toolbar.cellEl === td)
+        toolbar.hide();
+      hideEditingUi();
+      updateEdgeBars();
+    };
+    popupSettleTimer = window.setTimeout(tick, 150);
   };
   const sortBar = new SortBar({
     hostEl: () => el,
@@ -6130,7 +7063,8 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
       onCommit(after);
     }
   });
-  let fillHandle = !settings.enableFillHandle || import_obsidian4.Platform.isMobile || import_obsidian4.Platform.isTablet ? null : new FillHandle({
+  const mobileFillOff = (import_obsidian4.Platform.isMobile || import_obsidian4.Platform.isTablet) && !settings.enableMobileFillHandle;
+  let fillHandle = !settings.enableFillHandle || mobileFillOff ? null : new FillHandle({
     cellTd: (r, c) => cellMap[r]?.[c] ?? null,
     cellValue: (r, c) => grid[r]?.[c]?.t ?? "",
     cellVisible: (r, c) => visible(grid[r]?.[c] ?? null),
@@ -6183,7 +7117,7 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
     }
     const t2 = e.target;
     pardonRibbon = !!(t2 && !el.contains(t2) && t2.closest?.(".workspace-ribbon"));
-    if (!t2 || el.contains(t2) || t2.closest?.(".vt-bar, .vt-drag-grip, .vt-ghost, .vt-sort-pill, .menu, .modal, .modal-container, .suggestion-container, .workspace-ribbon, .prompt"))
+    if (!t2 || el.contains(t2) || t2.closest?.(".vt-bar, .vt-bottom-bar, .vt-c-strip, .vt-a-strip, .vt-drag-grip, .vt-ghost, .vt-sort-pill, .menu, .modal, .modal-container, .suggestion-container, .workspace-ribbon, .prompt"))
       return;
     lastOutsidePointerAt = Date.now();
     clearSelection();
@@ -6262,10 +7196,14 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
     if (extend) {
       const needR = r0 + rows.length - grid.length;
       const needC = c0 + maxCols - colCount(grid);
-      if (needR > 0)
+      if (needR > 0) {
         insertRowsBelow(grid, grid.length - 1, needR);
-      if (needC > 0)
+        noteInsertedRows(data, grid.length - needR, needR, settings.defaultRowHeight);
+      }
+      if (needC > 0) {
         insertColsRight(grid, colCount(grid) - 1, needC);
+        noteInsertedCols(data, colCount(grid) - needC, needC, settings.defaultColWidth);
+      }
     }
     for (let dr = 0; dr < rows.length; dr++) {
       for (let dc = 0; dc < rows[dr].length; dc++) {
@@ -6370,7 +7308,7 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
     if (pendingFocusRestore || pendingSelectionRestore && (!table.isConnected || Date.now() - pendingSelectionRestore.at < 1e3))
       return;
     const related = e.relatedTarget;
-    if (related && (el.contains(related) || related.closest(".vt-bar, .vt-drag-grip, .vt-ghost, .vt-sort-pill, .menu, .modal, .modal-container, .suggestion-container, .workspace-ribbon, .prompt")))
+    if (related && (el.contains(related) || related.closest(".vt-bar, .vt-bottom-bar, .vt-c-strip, .vt-a-strip, .vt-drag-grip, .vt-ghost, .vt-sort-pill, .menu, .modal, .modal-container, .suggestion-container, .workspace-ribbon, .prompt")))
       return;
     if (!related && pardonRibbon) {
       pardonRibbon = false;
@@ -6806,6 +7744,50 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
       commit();
       return true;
     },
+    distributeCols() {
+      if (data.mode !== "RC")
+        return false;
+      const cols = grid[0]?.length ?? 0;
+      if (cols < 1)
+        return false;
+      flushActiveCell();
+      if (!data.colWidths)
+        data.colWidths = [];
+      const firstRow = tbody.querySelector("tr");
+      const widths = [];
+      for (let c = 0; c < cols; c++) {
+        const td = Array.from(firstRow?.querySelectorAll("td") ?? []).find((x) => parseInt(x.dataset.vtC ?? "-1", 10) === c);
+        widths.push(data.colWidths[c] ?? td?.offsetWidth ?? settings.defaultColWidth);
+      }
+      const avg = Math.max(settings.rcMinColWidth, Math.round(widths.reduce((a, b) => a + b, 0) / cols));
+      for (let c = 0; c < cols; c++)
+        data.colWidths[c] = avg;
+      pendingFocusRestore = { r: focusedR, c: focusedC, caretAtEnd: false };
+      rerenderMode();
+      onCommit(serialize(data));
+      return true;
+    },
+    distributeRows() {
+      if (data.mode !== "RC")
+        return false;
+      const rows = grid.length;
+      if (rows < 1)
+        return false;
+      flushActiveCell();
+      if (!data.rowHeights)
+        data.rowHeights = [];
+      const trs = Array.from(tbody.querySelectorAll("tr"));
+      const heights = [];
+      for (let r = 0; r < rows; r++)
+        heights.push(data.rowHeights[r] ?? trs[r]?.offsetHeight ?? settings.defaultRowHeight);
+      const avg = Math.max(settings.rcMinRowHeight, Math.round(heights.reduce((a, b) => a + b, 0) / rows));
+      for (let r = 0; r < rows; r++)
+        data.rowHeights[r] = avg;
+      pendingFocusRestore = { r: focusedR, c: focusedC, caretAtEnd: false };
+      rerenderMode();
+      onCommit(serialize(data));
+      return true;
+    },
     toggleZebra() {
       const on = effZebra(data, settings);
       data.zebra = !on;
@@ -6814,28 +7796,41 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
       return !on;
     }
   };
+  liveControllers.add(controller);
   const edgeUid = `u${Math.random().toString(36).slice(2, 10)}`;
   el.dataset.vtEdgeUid = edgeUid;
   const addRowBar = document.body.createDiv({ cls: "vt-edge-bar vt-edge-row", text: "+" });
   const addColBar = document.body.createDiv({ cls: "vt-edge-bar vt-edge-col", text: "+" });
   addRowBar.dataset.vtUid = edgeUid;
   addColBar.dataset.vtUid = edgeUid;
+  let draggingExpand = false;
   const hideEdgeBars = () => {
     addRowBar.classList.remove("vt-edge-on");
     addColBar.classList.remove("vt-edge-on");
+  };
+  const editorRect = () => {
+    const sc = el.closest(".cm-scroller");
+    if (sc) {
+      const r = sc.getBoundingClientRect();
+      return { top: r.top, bottom: r.bottom, left: r.left, right: r.right };
+    }
+    return { top: 0, bottom: window.innerHeight, left: 0, right: window.innerWidth };
   };
   const placeEdgeBars = () => {
     const wr = wrap.getBoundingClientRect();
     const tr = table.getBoundingClientRect();
     const vh = window.innerHeight;
+    const doc = editorRect();
     const hsH = hsBar.offsetHeight > 0 ? hsBar.offsetHeight + 6 : 0;
-    addRowBar.style.left = `${Math.round(wr.left)}px`;
-    addRowBar.style.top = `${Math.round(Math.min(wr.bottom + 5 + hsH, vh - 18))}px`;
-    addRowBar.style.width = `${Math.round(wr.width)}px`;
+    const rowLeft = Math.max(doc.left + 2, Math.min(wr.left, doc.right - 20));
+    addRowBar.style.left = `${Math.round(rowLeft)}px`;
+    addRowBar.style.top = `${Math.round(Math.max(doc.top + 2, Math.min(wr.bottom + 5 + hsH, vh - 18, doc.bottom - 18)))}px`;
+    addRowBar.style.width = `${Math.round(Math.max(18, Math.min(wr.width, doc.right - rowLeft - 2)))}px`;
     const wrapRightVis = wr.left + wrap.clientWidth;
-    addColBar.style.top = `${Math.round(wr.top)}px`;
-    addColBar.style.left = `${Math.round(Math.min(tr.right + 2, wrapRightVis + 2))}px`;
-    addColBar.style.height = `${Math.round(wr.height)}px`;
+    const colTop = Math.max(doc.top + 2, wr.top);
+    addColBar.style.top = `${Math.round(colTop)}px`;
+    addColBar.style.left = `${Math.round(Math.max(doc.left + 2, Math.min(tr.right + 2, wrapRightVis + 2, doc.right - 18)))}px`;
+    addColBar.style.height = `${Math.round(Math.max(18, Math.min(wr.height - (colTop - wr.top), doc.bottom - colTop - 2)))}px`;
   };
   const edgeTick = () => {
     window.requestAnimationFrame(edgeTick);
@@ -6861,6 +7856,12 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
       hideEdgeBars();
       return;
     }
+    const doc = editorRect();
+    const wr0 = wrap.getBoundingClientRect();
+    if (wr0.bottom < doc.top || wr0.top > doc.bottom) {
+      hideEdgeBars();
+      return;
+    }
     const onLastRow = focusedR === grid.length - 1;
     const onLastCol = focusedC === (grid[0]?.length ?? 1) - 1;
     if (onLastRow || onLastCol)
@@ -6871,29 +7872,184 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
   const addRowAtEnd = () => {
     flushActiveCell();
     insertRowsBelow(grid, grid.length - 1, 1);
+    noteInsertedRows(data, grid.length - 1, 1, settings.defaultRowHeight);
     applyFocusRestore(0, 0, false);
     onCommit(serialize(data));
   };
   const addColAtEnd = () => {
     flushActiveCell();
     insertColsRight(grid, (grid[0]?.length ?? 1) - 1, 1);
+    noteInsertedCols(data, colCount(grid) - 1, 1, settings.defaultColWidth);
     applyFocusRestore(0, 0, false);
     onCommit(serialize(data));
   };
-  for (const bar of [addRowBar, addColBar]) {
-    bar.addEventListener("touchstart", (e) => e.preventDefault(), { passive: false });
-    bar.addEventListener("pointerdown", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      if (e.button !== 0 && e.pointerType === "mouse")
-        return;
-      hideEdgeBars();
-      if (bar === addRowBar)
-        addRowAtEnd();
-      else
-        addColAtEnd();
-    });
-  }
+  const toolbarCommit = (s) => {
+    const shift = toolbar.consumeFocusShift();
+    applyFocusRestore(shift?.dr ?? 0, shift?.dc ?? 0, shift?.resetCaret ?? false);
+    onCommit(s);
+  };
+  const toolbarQueueInput = () => {
+    pendingDirty = true;
+    queueInputCommit();
+  };
+  const toolbarFlushInput = () => {
+    pendingDirty = true;
+    flushInputCommit();
+  };
+  const toolbarRefocus = (r, c, sel) => {
+    focusCell(r, c, false, sel ? sel.a : null, sel ? sel.b : null);
+  };
+  const toolbarSyncCell = (rr, cc, sel) => {
+    const td2 = cellMap[rr]?.[cc];
+    const cd2 = grid[rr]?.[cc];
+    if (!td2 || !cd2 || isDiag(cd2))
+      return;
+    if (isWysiwyg(td2))
+      resyncCellFromSource(td2, cd2.t);
+    else {
+      populateCell(td2, cd2.t, grid, sourcePath, resolveImage, onTodoToggle(rr, cc), handleOpenLink);
+      td2.dataset.vtView = "view";
+      scheduleMathRender(td2);
+    }
+    if (!sel)
+      return;
+    lastCaretRC = { r: rr, c: cc };
+    lastCaretOffset = sel.a;
+    lastCaretEnd = sel.b;
+    syncTableFocusCaret(rr, cc);
+  };
+  const toolbarBind = (td, r, c, rebind) => {
+    const args = [
+      td,
+      data,
+      r,
+      c,
+      toolbarCommit,
+      flushActiveCell,
+      () => onConvertToMd(grid),
+      () => onConvertToHtml(grid),
+      selOps,
+      toolbarSyncCell,
+      toolbarQueueInput,
+      toolbarFlushInput,
+      toolbarRefocus
+    ];
+    if (rebind)
+      toolbar.rebind(...args);
+    else
+      toolbar.show(...args);
+  };
+  const showBarForCell = (td) => {
+    const { r, c } = tdCoords(td);
+    if (r < 0 || c < 0)
+      return;
+    showEditingUi();
+    updateEdgeBars();
+    syncFillHandle();
+    if (import_obsidian4.Platform.isDesktop && !settings.enableDesktopToolbar)
+      return;
+    if ((import_obsidian4.Platform.isMobile || import_obsidian4.Platform.isTablet) && !settings.enableMobileToolbar)
+      return;
+    toolbarBind(td, r, c, false);
+  };
+  const ensureSelectionBar = () => {
+    if (!selRects.length || !table.closest(".cm-editor"))
+      return;
+    const ae = document.activeElement;
+    let td = null;
+    if (ae instanceof HTMLElement && ae.matches("td") && table.contains(ae))
+      td = ae;
+    if (!td) {
+      const rc = selRects[0];
+      td = cellMap[rc?.r1]?.[rc?.c1] ?? null;
+    }
+    if (!td || toolbar.shownFor(td))
+      return;
+    showBarForCell(td);
+  };
+  const clearExpandPreview = () => {
+    wrap.parentElement?.querySelectorAll(".vt-expand-preview").forEach((el2) => el2.remove());
+    document.querySelectorAll(".vt-expand-preview").forEach((el2) => el2.remove());
+  };
+  const showExpandPreview = (count) => {
+    clearExpandPreview();
+    if (count <= 0)
+      return;
+    const wr = wrap.getBoundingClientRect();
+    const tr = table.getBoundingClientRect();
+    const preview = document.body.createDiv({ cls: "vt-expand-preview vt-expand-row" });
+    const doc = editorRect();
+    const unit = data.rowHeights?.[data.rowHeights.length - 1] ?? 28;
+    const maxH = Math.max(0, doc.bottom - (tr.bottom + 2) - 2);
+    preview.style.left = `${Math.round(wr.left)}px`;
+    preview.style.top = `${Math.round(Math.min(tr.bottom + 2, doc.bottom - 2))}px`;
+    preview.style.width = `${Math.round(Math.min(tr.width, wr.width))}px`;
+    preview.style.maxHeight = `${Math.round(maxH)}px`;
+    const cols = grid[0]?.length ?? 1;
+    for (let i = 0; i < count; i++) {
+      const line = preview.createDiv({ cls: "vt-expand-preview-line" });
+      line.style.height = `${unit}px`;
+      for (let c = 0; c < cols; c++)
+        line.createDiv({ cls: "vt-expand-preview-cell" });
+    }
+  };
+  addRowBar.addEventListener("touchstart", (e) => e.preventDefault(), { passive: false });
+  addColBar.addEventListener("touchstart", (e) => e.preventDefault(), { passive: false });
+  addColBar.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.button !== 0 && e.pointerType === "mouse")
+      return;
+    addColAtEnd();
+  });
+  addRowBar.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.button !== 0 && e.pointerType === "mouse")
+      return;
+    if (!settings.enablePlusDragExpand) {
+      addRowAtEnd();
+      return;
+    }
+    draggingExpand = true;
+    const start = e.clientY;
+    const unit = data.rowHeights?.[data.rowHeights.length - 1] ?? 28;
+    let count = 0;
+    const move = (ev) => {
+      const next = Math.max(0, Math.floor((ev.clientY - start) / (unit * 0.75)));
+      if (next !== count) {
+        count = next;
+        showExpandPreview(count);
+      }
+    };
+    const finish = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      window.clearTimeout(staleGuard);
+      draggingExpand = false;
+      clearExpandPreview();
+      flushActiveCell();
+      const n = count > 0 ? count : 1;
+      insertRowsBelow(grid, grid.length - 1, n);
+      noteInsertedRows(data, grid.length - n, n, settings.defaultRowHeight);
+      applyFocusRestore(0, 0, false);
+      onCommit(serialize(data));
+      updateEdgeBars();
+    };
+    const staleGuard = window.setTimeout(() => {
+      if (!el.isConnected) {
+        window.removeEventListener("pointermove", move);
+        window.removeEventListener("pointerup", finish);
+        window.removeEventListener("pointercancel", finish);
+        draggingExpand = false;
+        clearExpandPreview();
+      }
+    }, 800);
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+  });
   const exitTable = (td, direction) => {
     if (selRects.length)
       clearSelection();
@@ -6912,6 +8068,60 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
     cd.t = next;
     onCommit(serialize(data));
   };
+  const refreshFormulaCells = () => {
+    for (let r = 0; r < grid.length; r++) {
+      for (let c = 0; c < (grid[0]?.length ?? 0); c++) {
+        const cd = grid[r]?.[c];
+        const td = cellMap[r]?.[c];
+        if (!cd || !td || !visible(cd) || isDiag(cd) || isWysiwyg(td))
+          continue;
+        if (!/^=[A-Z]+\(/i.test(cd.t))
+          continue;
+        populateCell(td, cd.t, grid, sourcePath, resolveImage, onTodoToggle(r, c), handleOpenLink);
+      }
+    }
+  };
+  let handoverOut = null;
+  hostInstances.set(el, {
+    clean: null,
+    live: () => table.isConnected && el.contains(table),
+    refresh: refreshFormulaCells,
+    get handedOver() {
+      return handoverOut;
+    },
+    takeOver: (incoming) => {
+      if (!pendingDirty)
+        return null;
+      const mine = serialize(data);
+      if (sameSource(mine, incoming))
+        return null;
+      if (!sameSource(lastCommittedSource, incoming))
+        return null;
+      flushDiagZone();
+      const out = serialize(data);
+      pendingDirty = false;
+      const req = pendingFocusRestore;
+      if (lastCaretRC && lastCaretOffset != null && (!req || req.expires === void 0 && req.r === lastCaretRC.r && req.c === lastCaretRC.c)) {
+        pendingFocusRestore = {
+          r: lastCaretRC.r,
+          c: lastCaretRC.c,
+          caretAtEnd: false,
+          textOffset: lastCaretOffset,
+          textOffsetEnd: lastCaretEnd
+        };
+      }
+      handoverOut = out;
+      commit();
+      return out;
+    }
+  });
+  const markClean = (out) => {
+    const inst = hostInstances.get(el);
+    if (inst)
+      inst.clean = { source: out, at: Date.now() };
+  };
+  if (builtFromHandover)
+    markClean(source);
   let lastTablePointerDown = 0;
   let recentPointerTd = null;
   table.addEventListener("pointerdown", () => {
@@ -6991,12 +8201,15 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
         sourcePath,
         resolveImage,
         imgResizeEnabled: settings.enableImgResize,
+        noColorFontWrapper: settings.noColorFontWrapper,
         onTodoToggle: onTodoToggle(r, c),
         onOpenLink: handleOpenLink,
         onMdGridPaste: (r0, c0, rows) => {
           pasteGridRows(r0, c0, rows, false);
           clearSelection();
         },
+        // 问题1：每个输入字符落盘一次（合帧），不再依赖 blur/layout-change
+        onInput: () => queueInputCommit(),
         renderPasses: (el2) => {
           renderInlineCode(el2);
           renderMarkdown(el2);
@@ -7041,38 +8254,7 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
           showBarFor();
         }
       });
-      const showBarFor = () => {
-        showEditingUi();
-        updateEdgeBars();
-        syncFillHandle();
-        if (import_obsidian4.Platform.isDesktop && !settings.enableDesktopToolbar)
-          return;
-        if ((import_obsidian4.Platform.isMobile || import_obsidian4.Platform.isTablet) && !settings.enableMobileToolbar)
-          return;
-        toolbar.show(
-          td,
-          data,
-          r,
-          c,
-          (s) => {
-            const shift = toolbar.consumeFocusShift();
-            applyFocusRestore(shift?.dr ?? 0, shift?.dc ?? 0, shift?.resetCaret ?? false);
-            onCommit(s);
-          },
-          flushActiveCell,
-          () => onConvertToMd(grid),
-          () => onConvertToHtml(grid),
-          selOps,
-          // 浮窗文本类操作后按新 grid 源码重投聚焦格（防离焦投影回写旧值覆盖——不保存的根因）
-          (rr, cc) => {
-            const td2 = cellMap[rr]?.[cc];
-            const cd2 = grid[rr]?.[cc];
-            if (!td2 || !cd2 || isDiag(cd2) || !isWysiwyg(td2))
-              return;
-            resyncCellFromSource(td2, cd2.t);
-          }
-        );
-      };
+      const showBarFor = () => showBarForCell(td);
       td.addEventListener("focus", () => {
         if (!td.closest(".cm-editor")) {
           td.blur();
@@ -7081,7 +8263,7 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
         focusedR = r;
         focusedC = c;
         activeController = controller;
-        lastTableFocus = { host: el, r, c, at: Date.now() };
+        lastTableFocus = { host: el, r, c, at: Date.now(), off: null, end: null };
         if (isDiag(cellData)) {
           prepareDiagEdit(td);
           enterDiagZone(td);
@@ -7139,8 +8321,34 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
         updateEdgeBars();
       };
       td.addEventListener("blur", (e) => {
-        if (recentPointerTd === td && Date.now() - lastTablePointerDown < 500)
+        {
+          const rel = e.relatedTarget;
+          const toPopup = !!rel && !!rel.closest(".vt-c-strip, .vt-a-strip");
+          if (document.body.dataset.vtPopupOpen === "1" && toolbar.cellEl === td && grid[r]?.[c] && !isDiag(grid[r][c]) && (toPopup || toolbarAnchorCell() === td)) {
+            const cellNow = grid[r][c];
+            const htmlS = normalizeCellHtml(stripRcHandles(isWysiwyg(td) ? projectSource(td) : td.innerHTML));
+            if (cellNow.t !== htmlS) {
+              cellNow.t = normalizeCellNewlines(htmlS);
+              pendingDirty = true;
+            }
+            const ss = toolbar.getSavedSel();
+            lastCaretRC = { r, c };
+            lastCaretOffset = ss ? ss.a : null;
+            lastCaretEnd = ss && ss.b > ss.a ? ss.b : null;
+            syncTableFocusCaret(r, c);
+            schedulePopupSettle(td, r, c);
+            return;
+          }
+        }
+        if (recentPointerTd === td && Date.now() - lastTablePointerDown < 500) {
+          const html2 = normalizeCellHtml(stripRcHandles(isWysiwyg(td) ? projectSource(td) : td.innerHTML));
+          const cellNow = grid[r]?.[c];
+          if (cellNow && cellNow.t !== html2) {
+            cellNow.t = normalizeCellNewlines(html2);
+            pendingDirty = true;
+          }
           return;
+        }
         if (lastTableFocus?.host === el)
           lastTableFocus = null;
         const cell2 = grid[r]?.[c];
@@ -7160,15 +8368,15 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
             pendingDirty = true;
             autoExpandRowHeight(td, data, r, true);
           }
-          if (Date.now() - lastOutsidePointerAt < 400)
+          if (Date.now() - lastOutsidePointerAt < 400 && !selRects.length)
             hideEditingUi();
           window.setTimeout(() => {
+            if (pendingDirty && !table.contains(document.activeElement)) {
+              pendingDirty = false;
+              commitKeepingSelection();
+            }
             if (!table.isConnected || table.contains(document.activeElement))
               return;
-            if (pendingDirty) {
-              commit();
-              pendingDirty = false;
-            }
             if (isWysiwyg(td))
               exitWysiwyg(td);
             populateCell(td, cell2.t, grid, sourcePath, resolveImage, onTodoToggle(r, c), handleOpenLink);
@@ -7199,9 +8407,9 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
         if (e.relatedTarget) {
           const related = e.relatedTarget;
           if (related?.closest(".vt") !== td.closest(".vt")) {
-            commit();
+            commitKeepingSelection();
             const uiClick = document.body.dataset.vtBarClick === "1" || document.body.dataset.vtModeClick === "1";
-            if (!uiClick) {
+            if (!uiClick && !selRects.length) {
               toolbar.hide();
               if (!table.contains(document.activeElement))
                 hideEditingUi();
@@ -7210,15 +8418,19 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
           }
         } else {
           window.setTimeout(() => {
+            if (pendingDirty && !table.contains(document.activeElement)) {
+              pendingDirty = false;
+              commitKeepingSelection();
+            }
             if (!table.isConnected)
               return;
             if (table.contains(document.activeElement))
               return;
             if (Date.now() - lastTablePointerDown < 400)
               return;
-            commit();
+            commitKeepingSelection();
             const uiClick = document.body.dataset.vtBarClick === "1" || document.body.dataset.vtModeClick === "1";
-            if (!uiClick) {
+            if (!uiClick && !selRects.length) {
               toolbar.hide();
               hideEditingUi();
             }
@@ -7360,7 +8572,7 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
   });
   applyModeStyles(wrap, table, data, hsBar);
   bindRcResizeHandles(table, data, false, () => {
-  }, settings.enableRcScale);
+  }, settings.enableRcScale, settings.rcMinColWidth, settings.rcMinRowHeight);
   scheduleMathRender(table);
   const refreshHeader = () => {
     const style = settings.headerStyle ?? "none";
@@ -7411,6 +8623,8 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
     }
     refreshHeader();
     applyTableStyle();
+    if (data.mode === "RC")
+      rerenderMode();
   };
   appearanceRegistry.set(el, refreshAppearance);
   refreshAppearance();
@@ -7435,32 +8649,7 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
     showEditingUi();
     const td = cellMap[fr]?.[fc];
     if (td && (import_obsidian4.Platform.isDesktop && settings.enableDesktopToolbar || (import_obsidian4.Platform.isMobile || import_obsidian4.Platform.isTablet) && settings.enableMobileToolbar)) {
-      toolbar.show(
-        td,
-        data,
-        fr,
-        fc,
-        (s) => {
-          const shift = toolbar.consumeFocusShift();
-          applyFocusRestore(shift?.dr ?? 0, shift?.dc ?? 0, shift?.resetCaret ?? false);
-          onCommit(s);
-        },
-        flushActiveCell,
-        () => onConvertToMd(grid),
-        () => onConvertToHtml(grid),
-        selOps,
-        // 浮窗文本类操作后的重投（2026-11-01 补）：此处 show 会覆盖 focus 链
-        // showBarFor 装的接线——旧表编辑请求被他表冒领消费时会在用户点击后
-        // 跑到这里，缺参时 syncCell=空函数 → 片段格式化的 resync 空跑 →
-        // 后续投影把旧 DOM 覆盖回 grid（写入丢 <i>/<b> 的根因）
-        (rr, cc) => {
-          const td2 = cellMap[rr]?.[cc];
-          const cd2 = grid[rr]?.[cc];
-          if (!td2 || !cd2 || isDiag(cd2) || !isWysiwyg(td2))
-            return;
-          resyncCellFromSource(td2, cd2.t);
-        }
-      );
+      toolbarBind(td, fr, fc, false);
     }
     const bringBack = () => {
       if (td && td.isConnected && table.contains(document.activeElement)) {
@@ -7490,6 +8679,7 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
   if (focusRunnerLog.length > FOCUS_RUNNER_LOG_MAX) {
     focusRunnerLog.splice(0, focusRunnerLog.length - FOCUS_RUNNER_LOG_MAX);
   }
+  let restoredNow = false;
   if (pendingFocusRestore) {
     const req = pendingFocusRestore;
     if (req.expectSource !== void 0 && source !== req.expectSource) {
@@ -7500,40 +8690,86 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
         pendingFocusRestore = null;
     } else {
       pendingFocusRestore = null;
-      const fr = req.r, fc = req.c, caretAtEnd3 = req.caretAtEnd, textOffset = req.textOffset ?? null;
+      const fr = req.r, fc = req.c, caretAtEnd3 = req.caretAtEnd;
+      const textOffset = req.textOffset ?? null;
+      const textOffsetEnd = req.textOffsetEnd ?? null;
       const isCreation = req.expires !== void 0;
+      const userMovedFocusAway = () => {
+        const holder = document.activeElement;
+        if (holder == null || !holder.instanceOf(HTMLElement))
+          return false;
+        if (!holder.isConnected)
+          return false;
+        if (table.contains(holder))
+          return false;
+        if (holder.closest(".vt-bar, .vt-bottom-bar, .vt-c-strip, .vt-a-strip"))
+          return false;
+        if (!isStealLikeFocus(holder, table))
+          return true;
+        return Date.now() - lastOutsidePointerAt < 2e3;
+      };
+      const popupCell = toolbar.cellRC;
+      const holder0 = document.activeElement;
+      const rebindPopup = !isCreation && toolbar.popupOpen && popupCell != null && popupCell.r === fr && popupCell.c === fc && holder0 != null && holder0.instanceOf(HTMLElement) && !!holder0.closest(".vt-c-strip, .vt-a-strip");
+      const rebindNow = () => {
+        const tdP = cellMap[fr]?.[fc];
+        if (!tdP || !tdP.isConnected)
+          return false;
+        toolbarBind(tdP, fr, fc, true);
+        showEditingUi();
+        restoredNow = true;
+        disarmFocusRestore();
+        return true;
+      };
       const tryInitialFocus = () => {
         const td = cellMap[fr]?.[fc];
         if (!td || !td.isConnected) {
           if (isCreation && req.expires !== void 0 && Date.now() < req.expires) {
             pendingFocusRestore = req;
           }
-          return;
+          return false;
         }
-        if (document.activeElement === td || focusCell(fr, fc, caretAtEnd3, textOffset)) {
+        if (!isCreation && userMovedFocusAway())
+          return false;
+        if (document.activeElement === td || focusCell(fr, fc, caretAtEnd3, textOffset, textOffsetEnd)) {
           if (document.activeElement === td) {
+            flushPendingKeys(td);
             finishInitialFocus(fr, fc);
-            return;
+            return true;
           }
         }
         if (!isCreation)
-          return;
+          return false;
         if (req.expires !== void 0 && Date.now() < req.expires) {
           const holder = document.activeElement;
           const yieldsToUser = holder != null && holder.instanceOf(HTMLElement) && holder !== document.body && !holder.closest(".cm-editor");
           if (!yieldsToUser)
             window.setTimeout(tryInitialFocus, 150);
         }
+        return false;
       };
-      window.requestAnimationFrame(tryInitialFocus);
+      if (rebindPopup) {
+        if (!rebindNow())
+          window.requestAnimationFrame(() => {
+            if (!rebindNow())
+              disarmFocusRestore();
+          });
+      } else if (isCreation) {
+        window.requestAnimationFrame(tryInitialFocus);
+      } else if (!(restoredNow = tryInitialFocus())) {
+        window.requestAnimationFrame(() => {
+          if (!tryInitialFocus())
+            disarmFocusRestore();
+        });
+      }
     }
   }
-  if (!pendingFocusRestore) {
-    const rc = reviveRC ?? (lastTableFocus && lastTableFocus.host === el && Date.now() - lastTableFocus.at < 2e3 && Date.now() - lastOutsidePointerAt > 2e3 ? { r: lastTableFocus.r, c: lastTableFocus.c } : null);
+  if (!pendingFocusRestore && !restoredNow) {
+    const rc = reviveRC ?? (lastTableFocus && lastTableFocus.host === el && Date.now() - lastTableFocus.at < 2e3 && Date.now() - lastOutsidePointerAt > 2e3 ? { r: lastTableFocus.r, c: lastTableFocus.c, off: lastTableFocus.off, end: lastTableFocus.end } : null);
     if (rc) {
       const tdRv = cellMap[rc.r]?.[rc.c];
       if (tdRv?.isConnected)
-        focusCell(rc.r, rc.c);
+        focusCell(rc.r, rc.c, false, rc.off, rc.end);
     }
   }
   if (pendingScrollAnchor && pendingScrollAnchor.host === el) {
@@ -7844,7 +9080,7 @@ function renderMarkdown(root) {
   let node;
   while (node = walker.nextNode()) {
     const text = node.textContent;
-    if (!text || !/[*_~=`]/.test(text))
+    if (!text || !/[*_~=`#]/.test(text))
       continue;
     if (node.parentElement?.closest("b, i, mark, s, a, code, img, label"))
       continue;
@@ -8710,7 +9946,430 @@ var LUCIDE_ICONS = [
   "pin"
 ];
 
+// src/inline-style.ts
+var VOID_TAGS = /* @__PURE__ */ new Set(["br", "img", "hr", "input", "wbr", "area", "base", "col", "embed", "source", "track"]);
+var isAlnum = (ch) => !!ch && /[0-9A-Za-z]/.test(ch);
+var isSpace = (ch) => !!ch && /\s/.test(ch);
+function tagEnd(s, i) {
+  let quote = "";
+  for (let j = i + 1; j < s.length; j++) {
+    const ch = s[j];
+    if (quote) {
+      if (ch === quote)
+        quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'")
+      quote = ch;
+    else if (ch === ">")
+      return j + 1;
+  }
+  return -1;
+}
+function findCtor(stack, kind, tag) {
+  for (let i = stack.length - 1; i >= 0; i--) {
+    const c = stack[i];
+    if (c && c.kind === kind && c.tag === tag)
+      return i;
+  }
+  return -1;
+}
+function applyClose(stack, kind, tag) {
+  const idx = findCtor(stack, kind, tag);
+  if (idx >= 0)
+    stack.length = idx;
+}
+function mdMarkerAt(s, i, stack) {
+  const ch = s[i];
+  if (ch !== "*" && ch !== "_" && ch !== "~" && ch !== "=")
+    return null;
+  const prev = s[i - 1];
+  const three = s.slice(i, i + 3);
+  if (three === "***" || three === "___") {
+    if (findCtor(stack, "md", three) >= 0)
+      return three;
+    return i + 3 < s.length && !isSpace(s[i + 3]) ? three : null;
+  }
+  const two = s.slice(i, i + 2);
+  if (two === "**" || two === "__" || two === "~~" || two === "==") {
+    if (findCtor(stack, "md", two) >= 0)
+      return two;
+    return i + 2 < s.length && !isSpace(s[i + 2]) ? two : null;
+  }
+  if (ch === "~" || ch === "=")
+    return null;
+  if (findCtor(stack, "md", ch) >= 0)
+    return isSpace(prev) ? null : ch;
+  if (ch === "*")
+    return i + 1 < s.length && !isSpace(s[i + 1]) ? ch : null;
+  if (isAlnum(prev) || i + 1 >= s.length || isSpace(s[i + 1]))
+    return null;
+  return ch;
+}
+function tokenize(s) {
+  const toks = [];
+  const stack = [];
+  let i = 0;
+  let textStart = 0;
+  const flushText = (end) => {
+    if (end > textStart)
+      toks.push({ t: "text", s: textStart, e: end });
+  };
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === "<" && /^[a-zA-Z/!]/.test(s[i + 1] ?? "")) {
+      const e = tagEnd(s, i);
+      if (e > 0) {
+        flushText(i);
+        const raw = s.slice(i, e);
+        if (s[i + 1] === "/") {
+          const tag = /^<\/\s*([a-zA-Z][a-zA-Z0-9]*)/.exec(raw)?.[1]?.toLowerCase() ?? "";
+          toks.push({ t: "close", s: i, e, kind: "html", tag });
+          applyClose(stack, "html", tag);
+        } else if (s[i + 1] === "!") {
+          toks.push({ t: "void", s: i, e });
+        } else {
+          const tag = /^<\s*([a-zA-Z][a-zA-Z0-9]*)/.exec(raw)?.[1]?.toLowerCase() ?? "";
+          if (VOID_TAGS.has(tag) || /\/\s*>$/.test(raw)) {
+            toks.push({ t: "void", s: i, e });
+          } else {
+            const sm = /\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(raw);
+            const style = sm ? sm[1] ?? sm[2] ?? "" : null;
+            const c = { kind: "html", tag, open: raw, close: `</${tag}>`, style, at: i };
+            toks.push({ t: "open", s: i, e, c });
+            stack.push(c);
+          }
+        }
+        i = e;
+        textStart = i;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    if (ch === "`") {
+      let k = 0;
+      while (s[i + k] === "`")
+        k++;
+      let j = i + k;
+      let found = -1;
+      while (j < s.length) {
+        if (s[j] === "`") {
+          let k2 = 0;
+          while (s[j + k2] === "`")
+            k2++;
+          if (k2 === k) {
+            found = j + k;
+            break;
+          }
+          j += k2;
+        } else
+          j++;
+      }
+      if (found > 0) {
+        flushText(i);
+        toks.push({ t: "code", s: i, e: found });
+        i = found;
+        textStart = i;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    const marker = mdMarkerAt(s, i, stack);
+    if (marker) {
+      flushText(i);
+      const idx = findCtor(stack, "md", marker);
+      if (idx >= 0) {
+        toks.push({ t: "close", s: i, e: i + marker.length, kind: "md", tag: marker });
+        stack.length = idx;
+      } else {
+        const c = { kind: "md", tag: marker, open: marker, close: marker, style: null, at: i };
+        toks.push({ t: "open", s: i, e: i + marker.length, c });
+        stack.push(c);
+      }
+      i += marker.length;
+      textStart = i;
+      continue;
+    }
+    i++;
+  }
+  flushText(s.length);
+  return toks;
+}
+function stackAt(s, pos) {
+  const stack = [];
+  for (const tk of tokenize(s)) {
+    if (tk.s >= pos)
+      break;
+    if (tk.t === "open")
+      stack.push(tk.c);
+    else if (tk.t === "close")
+      applyClose(stack, tk.kind, tk.tag);
+  }
+  return stack;
+}
+function mdHtml(tag) {
+  switch (tag) {
+    case "**":
+    case "__":
+      return { open: "<b>", close: "</b>" };
+    case "*":
+    case "_":
+      return { open: "<i>", close: "</i>" };
+    case "***":
+    case "___":
+      return { open: "<b><i>", close: "</i></b>" };
+    case "~~":
+      return { open: "<s>", close: "</s>" };
+    case "==":
+      return { open: "<mark>", close: "</mark>" };
+    default:
+      return null;
+  }
+}
+function convertStraddlingMd(src, a, b) {
+  const wanted = /* @__PURE__ */ new Set();
+  for (const c of [...stackAt(src, a), ...stackAt(src, b)]) {
+    if (c.kind === "md")
+      wanted.add(c.at);
+  }
+  if (!wanted.size)
+    return null;
+  const subs = /* @__PURE__ */ new Map();
+  const stack = [];
+  for (const tk of tokenize(src)) {
+    if (tk.t === "open")
+      stack.push(tk.c);
+    else if (tk.t === "close") {
+      const idx = findCtor(stack, tk.kind, tk.tag);
+      if (idx < 0)
+        continue;
+      const c = stack[idx];
+      if (c.kind === "md" && wanted.has(c.at)) {
+        const h = mdHtml(c.tag);
+        if (h) {
+          subs.set(c.at, h.open);
+          subs.set(tk.s, h.close);
+        }
+      }
+      stack.length = idx;
+    }
+  }
+  if (!subs.size)
+    return null;
+  let out = "";
+  let delta = 0;
+  let pa = a;
+  let pb = b;
+  let mappedA = false;
+  let mappedB = false;
+  for (const tk of tokenize(src)) {
+    if (!mappedA && a <= tk.s) {
+      pa = a + delta;
+      mappedA = true;
+    }
+    if (!mappedB && b <= tk.s) {
+      pb = b + delta;
+      mappedB = true;
+    }
+    const rep = subs.get(tk.s);
+    if (rep !== void 0) {
+      out += rep;
+      delta += rep.length - (tk.e - tk.s);
+    } else
+      out += src.slice(tk.s, tk.e);
+  }
+  if (!mappedA)
+    pa = a + delta;
+  if (!mappedB)
+    pb = b + delta;
+  return { out, a: pa, b: pb };
+}
+function provides(c, fmt) {
+  if (fmt.kind === "tag") {
+    if (c.kind === "html")
+      return fmt.tag === "b" ? c.tag === "b" || c.tag === "strong" : c.tag === "i" || c.tag === "em";
+    return fmt.tag === "b" ? c.tag === "**" || c.tag === "__" || c.tag === "***" || c.tag === "___" : c.tag === "*" || c.tag === "_" || c.tag === "***" || c.tag === "___";
+  }
+  return c.kind === "html" && c.tag === "span" && !!c.style && new RegExp(`(?:^|;)\\s*${fmt.prop}\\s*:`).test(c.style);
+}
+function residual(c, fmt) {
+  if (c.kind === "md") {
+    if (fmt.kind === "tag" && c.tag.length === 3) {
+      const rest = fmt.tag === "b" ? c.tag.slice(2) : c.tag.slice(0, 2);
+      return { open: rest, close: rest };
+    }
+    return null;
+  }
+  if (fmt.kind !== "prop" || c.tag !== "span" || !c.style)
+    return null;
+  const kept = c.style.split(";").map((d) => d.trim()).filter((d) => d && (d.split(":")[0] ?? "").trim().toLowerCase() !== fmt.prop);
+  if (!kept.length)
+    return null;
+  return { open: `<span style="${kept.join("; ")}">`, close: "</span>" };
+}
+function unwrapTarget(content, fmt) {
+  let out = "";
+  const stack = [];
+  for (const tk of tokenize(content)) {
+    if (tk.t === "open") {
+      const hit = provides(tk.c, fmt);
+      stack.push({ c: tk.c, drop: hit });
+      if (hit) {
+        const r = residual(tk.c, fmt);
+        if (r)
+          out += r.open;
+      } else
+        out += tk.c.open;
+    } else if (tk.t === "close") {
+      const top = stack.pop();
+      if (top && top.drop) {
+        const r = residual(top.c, fmt);
+        if (r)
+          out += r.close;
+      } else
+        out += content.slice(tk.s, tk.e);
+    } else {
+      out += content.slice(tk.s, tk.e);
+    }
+  }
+  return out;
+}
+function tidy(s, marks) {
+  let out = s;
+  let pts = marks.slice();
+  for (let pass = 0; pass < 60; pass++) {
+    const toks = tokenize(out);
+    const stack = [];
+    let cut = null;
+    for (let i = 0; i < toks.length && !cut; i++) {
+      const tk = toks[i];
+      if (tk.t === "open") {
+        const nx = toks[i + 1];
+        if (nx && nx.t === "close" && nx.kind === tk.c.kind && nx.tag === tk.c.tag && nx.s === tk.e) {
+          cut = [tk.s, nx.e];
+        } else
+          stack.push(tk.c);
+      } else if (tk.t === "close") {
+        const top = stack.pop();
+        const nx = toks[i + 1];
+        if (top && nx && nx.t === "open" && nx.s === tk.e && nx.c.kind === top.kind && nx.c.tag === top.tag && nx.c.open === top.open) {
+          cut = [tk.s, nx.e];
+        }
+      }
+    }
+    if (!cut)
+      break;
+    const d1 = cut[0];
+    const d2 = cut[1];
+    const map = (p) => p <= d1 ? p : p >= d2 ? p - (d2 - d1) : d1;
+    pts = pts.map(map);
+    out = out.slice(0, d1) + out.slice(d2);
+  }
+  return { out, marks: pts };
+}
+function textIndexAt(src, off) {
+  let n = 0;
+  for (const tk of tokenize(src)) {
+    if (tk.s >= off)
+      break;
+    if (tk.t === "text" || tk.t === "code")
+      n += Math.min(tk.e, off) - tk.s;
+    else if (tk.t === "void")
+      n += 1;
+  }
+  return n;
+}
+function sourceOffsetAtText(src, n) {
+  let acc = 0;
+  for (const tk of tokenize(src)) {
+    if (tk.t === "text" || tk.t === "code") {
+      const len = tk.e - tk.s;
+      if (acc + len >= n)
+        return tk.s + (n - acc);
+      acc += len;
+    } else if (tk.t === "void") {
+      if (acc + 1 >= n)
+        return tk.e;
+      acc += 1;
+    }
+  }
+  return src.length;
+}
+function rangeHasFormat(s, a, b, fmt) {
+  if (!(a >= 0 && b > a && b <= s.length))
+    return false;
+  const stack = [];
+  let sawText = false;
+  for (const tk of tokenize(s)) {
+    if (tk.s >= b)
+      break;
+    if (tk.t === "open") {
+      stack.push(tk.c);
+      continue;
+    }
+    if (tk.t === "close") {
+      applyClose(stack, tk.kind, tk.tag);
+      continue;
+    }
+    if (tk.t !== "text")
+      continue;
+    const lo = Math.max(a, tk.s);
+    const hi = Math.min(b, tk.e);
+    if (hi <= lo || !s.slice(lo, hi).trim())
+      continue;
+    if (!stack.some((c) => provides(c, fmt)))
+      return false;
+    sawText = true;
+  }
+  return sawText;
+}
+function restyleRange(src0, a0, b0, fmt, mode, value = "") {
+  if (!(a0 >= 0 && b0 > a0 && b0 <= src0.length))
+    return null;
+  const conv = convertStraddlingMd(src0, a0, b0);
+  const src = conv ? conv.out : src0;
+  const a = conv ? conv.a : a0;
+  const b = conv ? conv.b : b0;
+  const stackA = stackAt(src, a);
+  const stackB = stackAt(src, b);
+  const closesB = [...stackB].reverse().map((c) => c.close).join("");
+  const opensB = stackB.map((c) => c.open).join("");
+  let out = src.slice(0, b) + closesB + opensB + src.slice(b);
+  const closesA = [...stackA].reverse().map((c) => c.close).join("");
+  const opensA = stackA.map((c) => c.open).join("");
+  out = out.slice(0, a) + closesA + opensA + out.slice(a);
+  const rs = a + closesA.length;
+  const re = b + closesA.length + opensA.length + closesB.length;
+  const content = unwrapTarget(out.slice(rs, re), fmt);
+  let common = 0;
+  while (common < stackA.length && common < stackB.length && stackA[common].kind === stackB[common].kind && stackA[common].at === stackB[common].at)
+    common++;
+  const kept = stackA.slice(0, common).filter((c) => !provides(c, fmt));
+  const kOpens = kept.map((c) => c.open).join("");
+  const kCloses = [...kept].reverse().map((c) => c.close).join("");
+  let core = content;
+  if (kOpens && content.startsWith(kOpens) && content.endsWith(kCloses)) {
+    core = content.slice(kOpens.length, content.length - kCloses.length);
+  }
+  const wrapOpen = fmt.kind === "prop" ? `<span style="${fmt.prop}: ${value}">` : `<${fmt.tag}>`;
+  const wrapClose = fmt.kind === "prop" ? "</span>" : `</${fmt.tag}>`;
+  const head = kOpens + (mode === "add" ? wrapOpen : "");
+  const tail = (mode === "add" ? wrapClose : "") + kCloses;
+  const newRange = head + core + tail;
+  out = out.slice(0, rs) + newRange + out.slice(re);
+  const t2 = tidy(out, [rs, rs + head.length, rs + head.length + core.length, rs + newRange.length]);
+  const m = t2.marks;
+  const ra = m[0] ?? rs;
+  const rb = m[3] ?? ra;
+  const innerA = Math.max(ra, Math.min(m[1] ?? ra, rb));
+  const innerB = Math.max(innerA, Math.min(m[2] ?? innerA, rb));
+  return { out: t2.out, range: { a: ra, b: rb }, inner: { a: innerA, b: innerB } };
+}
+
 // src/bar.ts
+var import_obsidian5 = require("obsidian");
 var Toolbar = class {
   constructor() {
     this.cell = null;
@@ -8718,52 +10377,187 @@ var Toolbar = class {
     this.cellR = 0;
     this.cellC = 0;
     this.onCommit = null;
-    /** 按新 grid 源码重投聚焦格段 DOM（render.ts 提供；浮窗文本类操作后 DOM 与数据闭环用） */
+    /** 按新 grid 源码重投聚焦格段 DOM（render.ts 提供；浮窗文本类操作后 DOM 与数据闭环用）。
+     *  问题2/3：第三个参数给出处理后应保留的文字选区（源码偏移），render 侧直接登记——
+     *  焦点在弹出条输入框里时文档选区不保证读得回来，不能只靠 DOM 选区传递 */
     this.syncCell = null;
     this.flushCell = null;
     this.onConvertToMd = null;
     this.onConvertToHtml = null;
     this.selOps = null;
+    /** 问题6：新增行列时写入的 RC 默认尺寸（由渲染上下文提供） */
+    this.defaultColWidth = 120;
+    this.defaultRowHeight = 28;
+    /** 问题7：工具条按键 mousedown 时抢在焦点转移前保存格内文字选区（源码偏移） */
+    this.savedTextSel = null;
+    /** 问题6：字号滑条拖动期间的基准——首次套用时记下当时的源码、选区（sel=false 为整格）
+     *  与折叠光标，之后每个刻度都从同一份基准重算（不在上一次结果上叠加）；
+     *  滑动会话结束（点到滑区外 / 切格 / 浮窗收起）即作废 */
+    this.sizeBase = null;
+    /** 滑条最近一次预览的字号 */
+    this.sizeLast = 0;
+    /** 滑动会话的数据通道（render.ts 提供）：queueInput = 这一刻的值已进 grid、安排一次节流落盘
+     *  （与逐字输入同一条通道：停顿 300ms 落盘、连滑不停满 1000ms 也落）；flushInput = 立刻落盘
+     *  （松手 / 弹出条关闭）。没有这两个通道时滑条只预览不落盘 */
+    this.queueInput = null;
+    this.flushInput = null;
+    /** 弹出条因点击工具条自身（别的按钮 / 触发按钮）而关闭后，把焦点交还它引用的格子 */
+    this.refocusCell = null;
+    /** 触发按钮刚把弹出条点关：紧随其后的 mousedown 不得再把它点开（pointerdown 先于 mousedown 收条） */
+    this.reopenGuard = null;
     /** 单格结构操作待消费的聚焦修正（bug2：光标跟随原格） */
     this.focusShift = null;
     this.animated = false;
     this.animatedTimer = null;
+    /** 任务8：底浮条模式（官方风格 + 横滑查看更多） */
+    this.bottomBar = false;
+    /** 任务10：颜色/字号无包裹模式 */
+    this.noWrapper = true;
+    /** 任务10：C/A 弹出条（重建时销毁） */
+    this.colorStrip = null;
+    this.sizeStrip = null;
     /** 窗口缩放跟随（2026-10-18：窗口大小/位置改变后浮窗留在旧视口坐标偏离正中间） */
     this.onWinResize = () => {
       if (this.el.style.display !== "none")
         this.reposition();
     };
+    /** 滑动会话只在"点到滑区之外"时结束（用户令 2026-12-05：无论滑几下都不消失，点到滑条之外
+     *  的任何一个位置才收）。弹出条打开期间，文档内任何 pointerdown 只要不在弹出条上就收掉它——
+     *  包括再点一次触发按钮、点工具条上的别的按钮、点表格、点表外。收之前把已预览的值落盘。
+     *  点的是工具条自身时把焦点交还格子：按钮的 mousedown 紧随其后，它读的格内选区必须已经有效 */
+    this.onOutsidePointerDown = (e) => {
+      if (!this.sizeStrip && !this.colorStrip)
+        return;
+      const t2 = e.target;
+      if (!t2)
+        return;
+      if (this.sizeStrip?.contains(t2) || this.colorStrip?.contains(t2))
+        return;
+      const inBar = this.el.contains(t2);
+      const kind = this.sizeStrip ? "size" : "color";
+      const trig = t2 instanceof Element ? t2.closest("[data-vt-trigger]") : null;
+      if (inBar && trig?.dataset.vtTrigger === kind)
+        this.reopenGuard = { kind, until: Date.now() + 400 };
+      const r = this.cellR, c = this.cellC;
+      const sel = this.savedTextSel;
+      const cellAlive = !!this.cell && this.cell.isConnected;
+      this.closePopups({ deferFlush: true });
+      if (inBar && cellAlive)
+        this.refocusCell?.(r, c, sel);
+    };
     this.el = document.body.createDiv({ cls: "vt-bar" });
     this.el.style.display = `none`;
     this.buildRows();
     window.addEventListener("resize", this.onWinResize);
+    document.addEventListener("pointerdown", this.onOutsidePointerDown, true);
+  }
+  /** 所有工具条按钮 mousedown 统一调用：焦点还没离开 td 时保存文字选区 */
+  captureTextSel() {
+    this.savedTextSel = null;
+    if (this.cell && isWysiwyg(this.cell)) {
+      const sr = selectionSourceRange(this.cell);
+      if (sr)
+        this.savedTextSel = sr;
+      else {
+        const off = caretSourceOffset(this.cell);
+        if (off != null)
+          this.savedTextSel = { a: off, b: off };
+      }
+    }
+    document.body.dataset.vtBarClick = "1";
+    window.setTimeout(() => {
+      delete document.body.dataset.vtBarClick;
+    }, 200);
+  }
+  /** 浮窗当前引用的格（render.ts 判定"焦点在本表浮窗的弹出条上"时用） */
+  get cellEl() {
+    return this.cell;
+  }
+  /** 弹出条（颜色 / 字号）是否有开着的 */
+  get popupOpen() {
+    return !!(this.sizeStrip || this.colorStrip);
+  }
+  /** 浮窗当前引用格的坐标（render.ts 重渲染后判断"弹出条还属于这一格"用） */
+  get cellRC() {
+    return this.cell ? { r: this.cellR, c: this.cellC } : null;
+  }
+  /** 按钮按下时保存的格内选区 / 光标（源码偏移）；a === b 表示折叠光标 */
+  getSavedSel() {
+    return this.savedTextSel;
   }
   /* ===== 构建两行 ===== */
-  /** 语言切换后重建按钮（label/title 跟随当前 UI 语言） */
-  rebuild() {
+  /** 语言切换/模式切换后重建按钮 */
+  rebuild(options) {
+    if (options?.bottomBar !== void 0)
+      this.bottomBar = options.bottomBar;
+    if (options?.noWrapper !== void 0)
+      this.noWrapper = options.noWrapper;
+    this.closePopups();
     this.el.empty();
+    this.el.toggleClass("vt-bottom-bar", this.bottomBar);
+    this.el.toggleClass("vt-bar", !this.bottomBar);
     this.buildRows();
   }
+  /** 由插件根据设置调用（onload 与设置变更时） */
+  setBottomBar(enabled) {
+    if (this.bottomBar === enabled)
+      return;
+    this.rebuild({ bottomBar: enabled });
+  }
+  setNoWrapper(enabled) {
+    if (this.noWrapper === enabled)
+      return;
+    this.rebuild({ noWrapper: enabled });
+  }
+  /** 问题6：新增行列的 RC 默认尺寸（设置面板变更时同步） */
+  setDefaultSizes(colWidth, rowHeight) {
+    this.defaultColWidth = colWidth;
+    this.defaultRowHeight = rowHeight;
+  }
   buildRows() {
+    if (this.bottomBar) {
+      this.buildBottomBar();
+      return;
+    }
     const row1 = this.el.createDiv({ cls: "vt-bar-row" });
     const fmtDefs = [
       ["B", t("\u52A0\u7C97", "Bold"), "b"],
-      ["I", t("\u659C\u4F53", "Italic"), "i"],
-      ["A-", t("\u7F29\u5C0F\u5B57\u53F7", "Smaller"), "small"],
-      ["A+", t("\u653E\u5927\u5B57\u53F7", "Larger"), "big"]
+      ["I", t("\u659C\u4F53", "Italic"), "i"]
     ];
     for (const [label, hint, tag] of fmtDefs) {
       const btn = row1.createEl("button", { cls: "vt-bar-btn", text: label });
       btn.title = hint;
       btn.addEventListener("mousedown", (e) => {
         e.preventDefault();
-        document.body.dataset.vtBarClick = "1";
+        this.captureTextSel();
         this.wrap(tag);
         window.setTimeout(() => {
           delete document.body.dataset.vtBarClick;
         }, 200);
       });
     }
+    const cBtn = row1.createEl("button", { cls: "vt-bar-btn vt-bar-color-btn", text: "C" });
+    cBtn.dataset.vtTrigger = "color";
+    cBtn.title = t("\u6587\u5B57\u989C\u8272", "Text color");
+    cBtn.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      this.captureTextSel();
+      this.toggleColorStrip(cBtn);
+      window.setTimeout(() => {
+        delete document.body.dataset.vtBarClick;
+      }, 200);
+    });
+    const aBtn = row1.createEl("button", { cls: "vt-bar-btn vt-bar-size-btn", text: "A" });
+    aBtn.dataset.vtTrigger = "size";
+    aBtn.title = t("\u6587\u5B57\u5927\u5C0F", "Text size");
+    aBtn.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      this.captureTextSel();
+      this.toggleSizeStrip(aBtn);
+      window.setTimeout(() => {
+        delete document.body.dataset.vtBarClick;
+      }, 200);
+    });
     row1.createSpan({ cls: "vt-bar-sep" });
     const splitBtn = row1.createEl("button", { cls: "vt-bar-btn", text: t("\u62C6", "SP") });
     splitBtn.title = t("\u62C6\u5206\u5355\u5143\u683C", "Split cell");
@@ -8826,6 +10620,291 @@ var Toolbar = class {
       }, 200);
     });
   }
+  /* ===== 任务10：C（颜色）/ A（字号）弹出条 ===== */
+  closePopups(options) {
+    if (this.sizeBase && this.data && this.cell?.isConnected) {
+      const flush = this.flushInput;
+      if (options?.deferFlush)
+        window.setTimeout(() => flush?.(), 0);
+      else
+        flush?.();
+    }
+    this.sizeBase = null;
+    this.sizeLast = 0;
+    this.colorStrip?.remove();
+    this.colorStrip = null;
+    this.sizeStrip?.remove();
+    this.sizeStrip = null;
+    delete document.body.dataset.vtPopupOpen;
+  }
+  /** 弹出条整个生命周期内打标：焦点进输入框/滑条引发的 td blur
+   *  不能被判成"离表"而收掉浮窗（浮窗一收，弹出条也被 hide() 连带关闭） */
+  markPopupOpen() {
+    document.body.dataset.vtPopupOpen = "1";
+  }
+  /** 弹出条定位：按钮上方居中，固定定位防代码块容器裁剪 */
+  placeStrip(strip, anchor) {
+    const r = anchor.getBoundingClientRect();
+    strip.style.left = `${Math.round(r.left + r.width / 2 - strip.offsetWidth / 2)}px`;
+    strip.style.top = `${Math.round(r.top - strip.offsetHeight - 8)}px`;
+  }
+  toggleColorStrip(anchor) {
+    if (this.colorStrip) {
+      this.closePopups();
+      return;
+    }
+    if (this.reopenGuard?.kind === "color" && Date.now() < this.reopenGuard.until)
+      return;
+    this.closePopups();
+    this.markPopupOpen();
+    const strip = document.body.createDiv({ cls: "vt-c-strip" });
+    this.colorStrip = strip;
+    const presets = ["#e74c3c", "#3498db", "#2ecc71"];
+    for (const color of presets) {
+      const sw = strip.createDiv({ cls: "vt-c-swatch" });
+      sw.style.background = color;
+      sw.title = color;
+      sw.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        this.applyTextColor(color);
+        this.closePopups();
+      });
+    }
+    const input = strip.createEl("input", { cls: "vt-c-input" });
+    input.type = "text";
+    input.placeholder = "#rrggbb";
+    const dot = strip.createDiv({ cls: "vt-c-dot" });
+    dot.title = t("\u5E94\u7528\u989C\u8272", "Apply color");
+    dot.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      const v = input.value.trim();
+      if (v && CSS.supports("color", v))
+        this.applyTextColor(v);
+      this.closePopups();
+    });
+    input.addEventListener("keydown", (e) => {
+      e.stopPropagation();
+      if (e.key === "Enter") {
+        const v = input.value.trim();
+        if (v && CSS.supports("color", v))
+          this.applyTextColor(v);
+        this.closePopups();
+      }
+    });
+    strip.addEventListener("mousedown", (e) => {
+      if (e.target?.closest?.("input"))
+        return;
+      e.preventDefault();
+    });
+    this.placeStrip(strip, anchor);
+    window.requestAnimationFrame(() => strip.addClass("vt-strip-in"));
+    input.focus();
+  }
+  toggleSizeStrip(anchor) {
+    if (this.sizeStrip) {
+      this.closePopups();
+      return;
+    }
+    if (this.reopenGuard?.kind === "size" && Date.now() < this.reopenGuard.until)
+      return;
+    this.closePopups();
+    this.markPopupOpen();
+    const strip = document.body.createDiv({ cls: "vt-a-strip" });
+    this.sizeStrip = strip;
+    const current = this.currentFontSize();
+    const slider = strip.createEl("input", { cls: "vt-a-slider" });
+    slider.type = "range";
+    slider.min = "10";
+    slider.max = "32";
+    slider.step = "1";
+    slider.value = `${current}`;
+    const label = strip.createSpan({ cls: "vt-a-label", text: `${current}px` });
+    slider.addEventListener("input", () => {
+      label.textContent = `${slider.value}px`;
+      this.applyFontSize(parseInt(slider.value, 10), false);
+    });
+    slider.addEventListener("change", () => {
+      label.textContent = `${slider.value}px`;
+      this.applyFontSize(parseInt(slider.value, 10), true);
+    });
+    strip.addEventListener("mousedown", (e) => {
+      if (e.target?.closest?.("input"))
+        return;
+      e.preventDefault();
+    });
+    this.placeStrip(strip, anchor);
+    window.requestAnimationFrame(() => strip.addClass("vt-strip-in"));
+  }
+  /** 当前字号（从 td 计算样式或源码 <big>/<small> 栈推得），供滑条反映状态 */
+  currentFontSize() {
+    const td = this.cell;
+    if (!td)
+      return 14;
+    const size = parseFloat(window.getComputedStyle(td).fontSize);
+    return Number.isFinite(size) ? Math.max(10, Math.min(32, Math.round(size))) : 14;
+  }
+  /** 应用文字颜色：仅覆盖原有 <span style="color:..."> 包裹，不动其它样式块 */
+  applyTextColor(color) {
+    this.applyInline("color", color);
+  }
+  /** 应用字号：每个刻度都从首次记下的原始基准（源码 + 选区）重算，不在上一次结果上叠加。
+   *  final=false（拖动中）→ 改数据 + 渲染本格 + 安排节流落盘；final=true（松手）→ 同上并立刻落盘 */
+  applyFontSize(size, final) {
+    const ok = this.applyInline("font-size", `${size}px`, "preview", true);
+    if (!ok)
+      return;
+    this.sizeLast = size;
+    if (final)
+      this.flushInput?.();
+    else
+      this.queueInput?.();
+  }
+  /** 当前生效的格内文字选区（源码偏移）：优先 DOM 实时选区，其次按钮按下时保存的快照。
+   *  折叠光标的快照 a === b，由 selectionOrWhole 判为"无选区"。 */
+  currentTextSel() {
+    const td = this.cell;
+    if (!td || !isWysiwyg(td))
+      return this.savedTextSel;
+    return selectionSourceRange(td) ?? this.savedTextSel;
+  }
+  /** 本次操作的范围：有格内文字选区 → 选区（sel 非空）；否则 → 整格 [0, len)（sel 为 null）。
+   *  base 给出时（滑条拖动中）沿用它的范围。 */
+  selectionOrWhole(cd, base) {
+    if (base)
+      return { a: base.a, b: base.b, sel: base.sel ? { a: base.a, b: base.b } : null };
+    const sr = this.currentTextSel();
+    if (sr && sr.b > sr.a && sr.a >= 0 && sr.b <= cd.t.length)
+      return { a: sr.a, b: sr.b, sel: sr };
+    return { a: 0, b: cd.t.length, sel: null };
+  }
+  /** restyleRange 的结果落地：写 grid → 重投本格 → 把文字选区 / 折叠光标放回原处。
+   *  选区留在原文字上（不折叠到末尾）：用户可以接着对同一段叠加 / 切换其它格式；
+   *  提交引起的整表重渲染之后，由 render.ts 的 pendingFocusRestore 按同样的偏移把选区恢复回来。
+   *  整格操作时光标按"文字序号"映射（caretOff 是 src 里的源码偏移）——包裹标签的增删
+   *  不改文字，直接沿用旧源码偏移会落进标签里（光标跳格首）。 */
+  settleRestyle(res, sel, caretOff, src) {
+    if (!this.data)
+      return;
+    const cd = this.data.rows[this.cellR]?.[this.cellC];
+    if (!cd)
+      return;
+    cd.t = res.out;
+    const keep = sel ? { a: res.inner.a, b: res.inner.b } : null;
+    this.syncCell?.(this.cellR, this.cellC, keep);
+    if (keep)
+      this.savedTextSel = keep;
+    const td = this.cell;
+    if (!td || !isWysiwyg(td))
+      return;
+    if (keep)
+      setRangeAtSourceOffsets(td, keep.a, keep.b);
+    else if (caretOff != null) {
+      placeCaretAtSourceOffset(td, sourceOffsetAtText(res.out, textIndexAt(src, caretOff)));
+    }
+  }
+  /** 单一入口：在源码域把颜色 / 字号套到格内文字选区上；无选区则套整格。
+   *  问题2：选区必须精准——起点 / 终点落在原有格式块中间时，把原块在边界处断开
+   *  （红 ABCDE 选 BC 改蓝 → 红 A｜蓝 BC｜红 DE），区间内原有的同格式包裹先摘掉再统一套上。
+   *  - mode：'commit' 立即提交；'preview' 只写 grid + 重投本格（不直接触发整表重渲染——字号滑条
+   *    每一刻走这条，落盘由 applyFontSize 另行安排节流提交）
+   *  - fromBase：滑条专用——每个刻度都从 sizeBase（首次的源码 + 选区）重算。
+   *  返回是否真的改了源码 */
+  applyInline(prop, value, mode = "commit", fromBase = false) {
+    if (!this.data || !this.onCommit)
+      return false;
+    if (mode === "commit")
+      this.flushCell?.();
+    const td = this.cell;
+    const cd = this.data.rows[this.cellR]?.[this.cellC];
+    if (!cd)
+      return false;
+    const base = fromBase ? this.sizeBase : null;
+    const { a, b, sel } = this.selectionOrWhole(cd, base);
+    const src = base ? base.src : cd.t;
+    const caretOff = !sel && td && isWysiwyg(td) ? base ? base.caret : caretSourceOffset(td) : null;
+    if (mode === "preview" && !base) {
+      this.sizeBase = { src, a, b, sel: !!sel, caret: caretOff };
+    }
+    const res = restyleRange(src, a, b, { kind: "prop", prop }, "add", value);
+    if (!res)
+      return false;
+    this.settleRestyle(res, sel, caretOff, src);
+    if (mode !== "commit")
+      return true;
+    this.sizeBase = null;
+    this.sizeLast = 0;
+    this.flushCell?.();
+    this.onCommit(serialize(this.data));
+    return true;
+  }
+  /** 任务8：底部工具栏（贴近 Obsidian 官方底栏：单行图标、可横滑、外缘形状同浮窗） */
+  buildBottomBar() {
+    const fmt = (tag, icon, hint) => ({
+      icon,
+      label: tag,
+      hint,
+      run: () => this.wrap(tag)
+    });
+    const acts = [
+      fmt("b", "bold", t("\u52A0\u7C97", "Bold")),
+      fmt("i", "italic", t("\u659C\u4F53", "Italic")),
+      { icon: "palette", label: "C", hint: t("\u6587\u5B57\u989C\u8272", "Text color"), trigger: "color", run: () => this.toggleColorStrip(this.el.querySelector(".vt-bar-color-btn") ?? this.el) },
+      { icon: "type", label: "A", hint: t("\u6587\u5B57\u5927\u5C0F", "Text size"), trigger: "size", run: () => this.toggleSizeStrip(this.el.querySelector(".vt-bar-size-btn") ?? this.el) },
+      { label: t("\u62C6", "SP"), hint: t("\u62C6\u5206\u5355\u5143\u683C", "Split cell"), run: () => this.structOp("split", splitCell) },
+      { label: t("\u5408\u2193", "M\u2193"), hint: t("\u5411\u4E0B\u5408\u5E76\u5355\u5143\u683C", "Merge down"), run: () => this.structOp("merge", mergeDown) },
+      { label: t("\u5408\u2192", "M\u2192"), hint: t("\u5411\u53F3\u5408\u5E76\u5355\u5143\u683C", "Merge right"), run: () => this.structOp("merge", mergeRight) },
+      { label: t("\uFF0B\u884C", "+R"), hint: t("\u4E0B\u65B9\u63D2\u5165\u884C", "Insert row below"), run: () => this.structOp("insRowBelow", (g, r) => insertRow(g, r)) },
+      { label: t("\uFF0B\u5217", "+C"), hint: t("\u53F3\u4FA7\u63D2\u5165\u5217", "Insert column right"), run: () => this.structOp("insColRight", (g, _r, c) => insertCol(g, c)) },
+      { label: t("\uFF0D\u884C", "-R"), hint: t("\u5220\u9664\u672C\u884C", "Delete row"), run: () => this.structOp("delRows", (g, r) => deleteRow(g, r)) },
+      { label: t("\uFF0D\u5217", "-C"), hint: t("\u5220\u9664\u672C\u5217", "Delete column"), run: () => this.structOp("delCols", (g, _r, c) => deleteCol(g, c)) },
+      {
+        icon: "table",
+        label: "MD",
+        hint: t("\u8F6C\u6362\u4E3A markdown \u8868\u683C", "Convert to Markdown table"),
+        run: () => {
+          const convert = this.onConvertToMd;
+          document.body.dataset.vtBarClick = "1";
+          this.hide();
+          if (convert)
+            convert();
+          window.setTimeout(() => {
+            delete document.body.dataset.vtBarClick;
+          }, 200);
+        }
+      },
+      {
+        icon: "code",
+        label: "H5",
+        hint: t("\u8F6C\u6362\u4E3A HTML \u8868\u683C", "Convert to HTML table"),
+        run: () => {
+          const convert = this.onConvertToHtml;
+          document.body.dataset.vtBarClick = "1";
+          this.hide();
+          if (convert)
+            convert();
+          window.setTimeout(() => {
+            delete document.body.dataset.vtBarClick;
+          }, 200);
+        }
+      }
+    ];
+    for (const act of acts) {
+      const btn = this.el.createEl("button", { cls: "vt-bar-btn vt-bottom-btn", text: act.icon ? "" : act.label });
+      btn.title = act.hint;
+      if (act.trigger)
+        btn.dataset.vtTrigger = act.trigger;
+      if (act.icon)
+        (0, import_obsidian5.setIcon)(btn, act.icon);
+      btn.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        this.captureTextSel();
+        act.run();
+        window.setTimeout(() => {
+          delete document.body.dataset.vtBarClick;
+        }, 200);
+      });
+    }
+  }
   /** 执行结构操作：有选区 → 按选区批量执行；无选区 → 单格（原有行为 + 光标位置保持）。
    *  kind = null：纯单格文本类操作（字号族），选区路径已由调用方自行处理 */
   structOp(kind, fn) {
@@ -8853,6 +10932,10 @@ var Toolbar = class {
       // 合并后内容变化 → 光标落格首
     };
     this.focusShift = (kind ? shifts[kind] : void 0) ?? null;
+    if (kind === "insRowBelow")
+      noteInsertedRows(this.data, r + 1, 1, this.defaultRowHeight);
+    if (kind === "insColRight")
+      noteInsertedCols(this.data, c + 1, 1, this.defaultColWidth);
     fn(g, r, c);
     this.syncCell?.(r, c);
     commit(serialize(this.data));
@@ -8873,22 +10956,26 @@ var Toolbar = class {
   shownFor(cell2) {
     return this.cell === cell2 && this.el.style.display !== "none";
   }
-  /** 富文本格式：有选区 → 逐格整块包裹；格内文字选区（Shift+方向键/拖选）→ 只包
-   *  选中片段；无选区 → 聚焦格整格包裹（源码域）。
+  /** 富文本格式：有选区 → 逐格整块包裹；B / I → 按格内文字选区（无选区 = 整格）做切换；
+   *  其它 tag 走原有整格包裹通道。
    *  单格不再走 execCommand：其 DOM 修改会被 wysiwyg 源码投影丢弃（加粗/斜体不保存），
-   *  改与选区批量同语义直接包 grid 源码，经 commit 重渲染后持久化。
+   *  改与选区批量同语义直接改 grid 源码，经 commit 重渲染后持久化。
    *  字号复用本通道：tag = 'small' / 'big'，只写包裹标签，不涉及字号数值与内联样式 */
   wrap(tag) {
     if (this.selActive()) {
       this.selOps.wrapTag(tag);
       return;
     }
+    if (tag === "b" || tag === "i") {
+      this.toggleTag(tag);
+      return;
+    }
     const td = this.cell;
     if (td && isWysiwyg(td) && this.data && this.onCommit) {
       this.flushCell?.();
-      const sr = selectionSourceRange(td);
+      const sr = this.currentTextSel();
       const cd = this.data.rows[this.cellR]?.[this.cellC];
-      if (sr && cd && sr.b > sr.a) {
+      if (sr && cd && sr.b > sr.a && sr.a >= 0 && sr.b <= cd.t.length) {
         const frag = cd.t.slice(sr.a, sr.b);
         const wrapped = toggleWrapTag(frag, tag);
         if (wrapped !== frag) {
@@ -8908,12 +10995,61 @@ var Toolbar = class {
         cd.t = toggleWrapTag(cd.t, tag);
     });
   }
+  /** 问题3：B / I 是切换键。范围内（格内文字选区；没选文字 = 整格）每个字都已带该格式
+   *  （`<b>` / `<strong>` 或 `**` / `__`；斜体同理）→ 再点一下取消；否则加上。
+   *  取消时跨界包裹在选区边界处分段：`<b>bold</b>` 选 ol → `<b>b</b>ol<b>d</b>`。
+   *  处理后文字选区原样保留，再点一次同一个键就是反向切换。 */
+  toggleTag(tag) {
+    if (!this.data || !this.onCommit)
+      return;
+    this.flushCell?.();
+    const td = this.cell;
+    const cd = this.data.rows[this.cellR]?.[this.cellC];
+    if (!cd)
+      return;
+    const { a, b, sel } = this.selectionOrWhole(cd, null);
+    if (b <= a)
+      return;
+    const fmt = { kind: "tag", tag };
+    const mode = rangeHasFormat(cd.t, a, b, fmt) ? "remove" : "add";
+    const res = restyleRange(cd.t, a, b, fmt, mode);
+    if (!res || res.out === cd.t)
+      return;
+    const caretOff = !sel && td && isWysiwyg(td) ? caretSourceOffset(td) : null;
+    this.settleRestyle(res, sel, caretOff, cd.t);
+    this.flushCell?.();
+    this.onCommit(serialize(this.data));
+  }
   selActive() {
     return !!this.selOps && this.selOps.rects.length > 0;
   }
   /* ===== 显示/隐藏/定位 ===== */
   show(cell2, data, r, c, onCommit, flushCell, onConvertToMd, onConvertToHtml, selOps = null, syncCell = () => {
-  }) {
+  }, queueInput = null, flushInput = null, refocusCell = null) {
+    if (this.cell !== cell2)
+      this.closePopups();
+    this.attach(cell2, data, r, c, onCommit, flushCell, onConvertToMd, onConvertToHtml, selOps, syncCell, queueInput, flushInput, refocusCell);
+    this.savedTextSel = null;
+    this.present();
+  }
+  /** 重渲染后把浮窗接到同一格的新 td 上。焦点还在弹出条上（字号滑条会话中触发了重渲染）时不能
+   *  走 show：show 会因"引用格换了"收掉弹出条、清掉保存的选区，正在滑的会话就断了。这里原样
+   *  保留弹出条 / 保存的选区 / 拖动基准，只把引用格与回调换成新实例的；弹出条已不在时等同 show */
+  rebind(cell2, data, r, c, onCommit, flushCell, onConvertToMd, onConvertToHtml, selOps = null, syncCell = () => {
+  }, queueInput = null, flushInput = null, refocusCell = null) {
+    const keep = this.popupOpen && this.cellR === r && this.cellC === c;
+    if (!keep) {
+      this.show(cell2, data, r, c, onCommit, flushCell, onConvertToMd, onConvertToHtml, selOps, syncCell, queueInput, flushInput, refocusCell);
+      return;
+    }
+    this.attach(cell2, data, r, c, onCommit, flushCell, onConvertToMd, onConvertToHtml, selOps, syncCell, queueInput, flushInput, refocusCell);
+    if (this.el.style.display === "none")
+      this.present();
+    else
+      this.scheduleRepositionRetries();
+  }
+  /** 把浮窗接到某一格上（引用 + 回调），不碰显示状态、弹出条与保存的选区 */
+  attach(cell2, data, r, c, onCommit, flushCell, onConvertToMd, onConvertToHtml, selOps, syncCell, queueInput, flushInput, refocusCell) {
     this.cell = cell2;
     this.data = data;
     this.cellR = r;
@@ -8924,6 +11060,12 @@ var Toolbar = class {
     this.onConvertToHtml = onConvertToHtml;
     this.selOps = selOps;
     this.syncCell = syncCell;
+    this.queueInput = queueInput;
+    this.flushInput = flushInput;
+    this.refocusCell = refocusCell;
+  }
+  /** 浮窗上屏（含首次出现的入场动画与随后的位置重算） */
+  present() {
     if (this.animatedTimer !== null) {
       window.clearTimeout(this.animatedTimer);
       this.animatedTimer = null;
@@ -8968,9 +11110,10 @@ var Toolbar = class {
     window.setTimeout(() => this.reposition(), 120);
   }
   hide() {
+    this.closePopups();
     this.el.style.transform = ``;
     this.el.style.opacity = ``;
-    this.el.style.display = `none`;
+    this.el.style.display = "none";
     this.cell = null;
     this.data = null;
     this.onCommit = null;
@@ -8978,6 +11121,9 @@ var Toolbar = class {
     this.onConvertToMd = null;
     this.onConvertToHtml = null;
     this.selOps = null;
+    this.queueInput = null;
+    this.flushInput = null;
+    this.refocusCell = null;
     if (this.animatedTimer !== null)
       window.clearTimeout(this.animatedTimer);
     this.animatedTimer = window.setTimeout(() => {
@@ -8992,19 +11138,32 @@ var Toolbar = class {
     const sRect = scroller.getBoundingClientRect();
     if (sRect.width <= 0 || sRect.height <= 0)
       return false;
-    const w = this.el.offsetWidth || 280;
+    let w = this.el.offsetWidth || 280;
     const isMobile = document.body.classList.contains("is-mobile") || document.body.classList.contains("is-tablet");
     const hRef = isMobile ? scroller : scroller.querySelector(".cm-content") ?? scroller;
     const hRect = hRef.getBoundingClientRect();
     const refRect = hRect.width > 50 ? hRect : sRect;
+    const avail = Math.max(160, refRect.width - 16);
+    if (this.bottomBar) {
+      this.el.style.width = "";
+      w = this.el.offsetWidth || 280;
+    }
+    const barW = this.bottomBar ? Math.min(avail, w) : w;
     const left = Math.max(8, Math.min(
-      refRect.left + (refRect.width - w) / 2,
-      window.innerWidth - w - 8
+      refRect.left + (refRect.width - barW) / 2,
+      window.innerWidth - barW - 8
     ));
     this.el.style.position = `fixed`;
     this.el.style.left = `${left}px`;
-    this.el.style.top = `${sRect.top + sRect.height * 0.8}px`;
-    this.el.style.zIndex = `9999`;
+    this.el.style.width = this.bottomBar ? `${Math.round(barW)}px` : "";
+    if (this.bottomBar) {
+      this.el.style.top = `${Math.max(sRect.top, sRect.bottom - this.el.offsetHeight - 12)}px`;
+    } else {
+      const topBar = document.querySelector(".top-bar, .titlebar, .app-toolbar");
+      const minTop = topBar ? topBar.getBoundingClientRect().bottom + 4 : 8;
+      this.el.style.top = `${Math.max(minTop, sRect.top + sRect.height * 0.8)}px`;
+    }
+    this.el.style.zIndex = `var(--layer-menu, 65)`;
     return true;
   }
   /* ===== 文本格式化 ===== */
@@ -9015,6 +11174,7 @@ var Toolbar = class {
     if (this.animatedTimer !== null)
       window.clearTimeout(this.animatedTimer);
     window.removeEventListener("resize", this.onWinResize);
+    document.removeEventListener("pointerdown", this.onOutsidePointerDown, true);
     this.el.remove();
   }
 };
@@ -9554,7 +11714,17 @@ var DEFAULT_SETTINGS = {
   enableRcScale: true,
   enableImgResize: true,
   enableSortBar: true,
-  enableSortFullRow: false
+  enableSortFullRow: false,
+  rcMinColWidth: 40,
+  rcMinRowHeight: 24,
+  defaultColWidth: 120,
+  defaultRowHeight: 28,
+  enableMiddleDragScroll: true,
+  enablePlusDragExpand: true,
+  hideToolbarWhenRightMenuOpen: false,
+  enableMobileFillHandle: true,
+  useBottomBar: false,
+  noColorFontWrapper: true
 };
 var LEGACY_DEFAULT_CONTEXT_MENU = [
   "vt.alignL\uFF5Cvt.alignC\uFF5Cvt.alignR",
@@ -9570,7 +11740,7 @@ function isLegacyDefaultMenu(src) {
   const key = menuActionKey(src);
   return key === menuActionKey(LEGACY_DEFAULT_CONTEXT_MENU) || key === menuActionKey(LEGACY_DEFAULT_CONTEXT_MENU + "\nvt.paste");
 }
-var VtPlugin = class extends import_obsidian5.Plugin {
+var VtPlugin = class extends import_obsidian6.Plugin {
   constructor() {
     super(...arguments);
     /** 阅读模式写回定位缓存：渲染完成后 getSectionInfo 可用性最高，缓存行号供后续写回兜底
@@ -9589,7 +11759,7 @@ var VtPlugin = class extends import_obsidian5.Plugin {
       if (folder)
         templateFolder = folder;
     }
-    if (vault.getAbstractFileByPath((0, import_obsidian5.normalizePath)(templateFolder)) == null) {
+    if (vault.getAbstractFileByPath((0, import_obsidian6.normalizePath)(templateFolder)) == null) {
       try {
         await vault.createFolder(templateFolder);
       } catch (err) {
@@ -9626,7 +11796,7 @@ var VtPlugin = class extends import_obsidian5.Plugin {
     ];
     for (const tpl of templates) {
       const filePath = `${templateFolder}/${tpl.name}`;
-      if (vault.getAbstractFileByPath((0, import_obsidian5.normalizePath)(filePath)) == null) {
+      if (vault.getAbstractFileByPath((0, import_obsidian6.normalizePath)(filePath)) == null) {
         try {
           await vault.create(filePath, tpl.content);
         } catch (err) {
@@ -9635,7 +11805,7 @@ var VtPlugin = class extends import_obsidian5.Plugin {
         }
       }
     }
-    new import_obsidian5.Notice(lang2 === "zh" ? `\u5DF2\u5C06\u4E2D\u6587\u56FE\u8868\u6A21\u677F\u6DFB\u52A0\u81F3\u6A21\u677F\u6587\u4EF6\u5939\u300C${templateFolder}\u300D` : `English chart templates added to the templates folder "${templateFolder}"`);
+    new import_obsidian6.Notice(lang2 === "zh" ? `\u5DF2\u5C06\u4E2D\u6587\u56FE\u8868\u6A21\u677F\u6DFB\u52A0\u81F3\u6A21\u677F\u6587\u4EF6\u5939\u300C${templateFolder}\u300D` : `English chart templates added to the templates folder "${templateFolder}"`);
   }
   /** 官方"加载失败"提示不带技术细节：onload 全量捕获，错误消息直达 Notice 供真机定位 */
   async onload() {
@@ -9645,7 +11815,7 @@ var VtPlugin = class extends import_obsidian5.Plugin {
       const msg = e instanceof Error ? e.message : String(e);
       const first = e instanceof Error && e.stack ? (e.stack.split("\n")[1] || "").trim() : "";
       console.error("[Vtable] onload \u5931\u8D25\uFF1A", e);
-      new import_obsidian5.Notice(`Vtable \u52A0\u8F7D\u5931\u8D25\uFF1A${msg}
+      new import_obsidian6.Notice(`Vtable \u52A0\u8F7D\u5931\u8D25\uFF1A${msg}
 ${first}`, 0);
       throw e;
     }
@@ -9654,7 +11824,7 @@ ${first}`, 0);
     const savedSettings = await this.loadData();
     this.settings = Object.assign({}, DEFAULT_SETTINGS, savedSettings);
     if (!savedSettings || savedSettings.uiLang === void 0) {
-      this.settings.uiLang = import_obsidian5.moment.locale().startsWith("zh") ? "zh" : "en";
+      this.settings.uiLang = import_obsidian6.moment.locale().startsWith("zh") ? "zh" : "en";
     }
     if (isLegacyDefaultMenu(this.settings.contextMenu)) {
       this.settings.contextMenu = DEFAULT_CONTEXT_MENU;
@@ -9693,17 +11863,30 @@ ${first}`, 0);
       callback: () => {
         const ed = this.activeEditor();
         if (!ed) {
-          new import_obsidian5.Notice(t("\u5F53\u524D\u6CA1\u6709\u53EF\u7528\u7684\u7F16\u8F91\u5668", "No active editor"));
+          new import_obsidian6.Notice(t("\u5F53\u524D\u6CA1\u6709\u53EF\u7528\u7684\u7F16\u8F91\u5668", "No active editor"));
           return;
         }
         this.deleteCurrentVtable(ed);
       }
     });
     this.toolbar = new Toolbar();
+    this.toolbar.rebuild({ bottomBar: this.settings.useBottomBar, noWrapper: this.settings.noColorFontWrapper });
+    this.toolbar.setDefaultSizes(
+      Math.max(8, Math.round(this.settings.defaultColWidth || 120)),
+      Math.max(12, Math.round(this.settings.defaultRowHeight || 28))
+    );
     this.addSettingTab(new VtSettingTab(this.app, this));
     this.registerEvent(this.app.workspace.on("layout-change", () => {
-      getActiveTableController()?.flushCommit();
+      flushAllTableControllers();
+      this.syncRightSidebarToolbar();
     }));
+    const rightSplit = document.querySelector(".workspace-split.mod-right-split, .workspace-right");
+    if (rightSplit && typeof MutationObserver !== "undefined") {
+      const mo = new MutationObserver(() => this.syncRightSidebarToolbar());
+      mo.observe(rightSplit, { attributes: true, attributeFilter: ["class", "style"], childList: true, subtree: false });
+      this.register(() => mo.disconnect());
+    }
+    this.syncRightSidebarToolbar();
     this.registerDomEvent(window, "blur", () => this.toolbar.hide());
     this.registerDomEvent(document, "visibilitychange", () => {
       if (document.visibilityState === "hidden")
@@ -9741,7 +11924,7 @@ ${first}`, 0);
         (elHost) => {
           const ed = this.activeEditor();
           if (!ed) {
-            new import_obsidian5.Notice(t("\u5F53\u524D\u6CA1\u6709\u53EF\u7528\u7684\u7F16\u8F91\u5668", "No active editor"));
+            new import_obsidian6.Notice(t("\u5F53\u524D\u6CA1\u6709\u53EF\u7528\u7684\u7F16\u8F91\u5668", "No active editor"));
             return;
           }
           let anchor = -1;
@@ -9757,7 +11940,7 @@ ${first}`, 0);
           if (anchor >= 0) {
             ed.setCursor({ line: anchor + 1, ch: 0 });
           } else if (!findVtableBlock(ed)) {
-            new import_obsidian5.Notice(t("\u672A\u627E\u5230\u53EF\u8F6C\u6362\u7684\u56FE\u8868 vtable \u6A21\u677F", "No chart vtable template found"));
+            new import_obsidian6.Notice(t("\u672A\u627E\u5230\u53EF\u8F6C\u6362\u7684\u56FE\u8868 vtable \u6A21\u677F", "No chart vtable template found"));
             return;
           }
           this.vtableToChart(ed);
@@ -9801,6 +11984,7 @@ ${first}`, 0);
     });
     this.registerCellNavCommands();
     this.registerModeCommands();
+    this.registerRcLayoutCommands();
     this.registerHeaderBgCommand();
     this.registerSelectionFormatCommands();
     this.registerArrowIntoTable();
@@ -9832,7 +12016,7 @@ ${first}`, 0);
         callback: () => {
           const ctrl = getActiveTableController();
           if (!ctrl) {
-            new import_obsidian5.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
+            new import_obsidian6.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
             return;
           }
           ctrl.moveCell(dr, dc);
@@ -9853,10 +12037,43 @@ ${first}`, 0);
         callback: () => {
           const ctrl = getActiveTableController();
           if (!ctrl) {
-            new import_obsidian5.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
+            new import_obsidian6.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
             return;
           }
           ctrl.setMode(mode);
+        }
+      });
+    }
+  }
+  /** RC 模式尺寸均分命令（任务11） */
+  registerRcLayoutCommands() {
+    const defs = [
+      [
+        "vt-rc-even-cols",
+        t("\u5E73\u5747\u5206\u5E03\u5217\u5BBD\uFF08RC\uFF09", "Distribute columns evenly (RC)"),
+        t("RC \u6A21\u5F0F\u4E0B\u628A\u6240\u6709\u5217\u5BBD\u8BBE\u4E3A\u76F8\u540C\u503C\uFF08\u603B\u5BBD\u4E0D\u53D8\uFF09", "Set all column widths equal in RC mode (total width unchanged)"),
+        "distributeCols"
+      ],
+      [
+        "vt-rc-even-rows",
+        t("\u5E73\u5747\u5206\u5E03\u884C\u9AD8\uFF08RC\uFF09", "Distribute rows evenly (RC)"),
+        t("RC \u6A21\u5F0F\u4E0B\u628A\u6240\u6709\u884C\u9AD8\u8BBE\u4E3A\u76F8\u540C\u503C\uFF08\u603B\u9AD8\u4E0D\u53D8\uFF09", "Set all row heights equal in RC mode (total height unchanged)"),
+        "distributeRows"
+      ]
+    ];
+    for (const [id, name, _desc, method] of defs) {
+      this.addCommand({
+        id,
+        name,
+        callback: () => {
+          const ctrl = getActiveTableController();
+          if (!ctrl) {
+            new import_obsidian6.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
+            return;
+          }
+          if (!ctrl[method]()) {
+            new import_obsidian6.Notice(t("\u8BF7\u5148\u5207\u6362\u5230 RC \u6A21\u5F0F", "Switch to RC mode first"));
+          }
         }
       });
     }
@@ -9870,11 +12087,11 @@ ${first}`, 0);
       callback: () => {
         const ctrl = getActiveTableController();
         if (!ctrl) {
-          new import_obsidian5.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first"));
+          new import_obsidian6.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first"));
           return;
         }
         const removed = ctrl.toggleStyleAll();
-        new import_obsidian5.Notice(removed ? t("\u5DF2\u53D6\u6D88\u672C\u8868\u5168\u90E8\u6837\u5F0F", "All styles removed for this table") : t("\u672C\u8868\u6CA1\u6709\u53EF\u5220\u9664\u7684\u6837\u5F0F", "No styles to remove on this table"));
+        new import_obsidian6.Notice(removed ? t("\u5DF2\u53D6\u6D88\u672C\u8868\u5168\u90E8\u6837\u5F0F", "All styles removed for this table") : t("\u672C\u8868\u6CA1\u6709\u53EF\u5220\u9664\u7684\u6837\u5F0F", "No styles to remove on this table"));
       }
     });
     this.addCommand({
@@ -9883,15 +12100,15 @@ ${first}`, 0);
       callback: () => {
         const ctrl = getActiveTableController();
         if (!ctrl) {
-          new import_obsidian5.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first"));
+          new import_obsidian6.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first"));
           return;
         }
         if (this.settings.headerStyle === "none") {
-          new import_obsidian5.Notice(t("\u672A\u542F\u7528\u8868\u5934\u5E95\u8272\uFF1A\u8BF7\u5148\u5728\u8BBE\u7F6E\u4E2D\u5C06\u300C\u8868\u5934\u5E95\u8272\u300D\u8BBE\u4E3A\u4E3B\u9898\u8272\u6216\u81EA\u5B9A\u4E49\u8272", "Header background is off: set it to Theme color or Custom color in settings first"));
+          new import_obsidian6.Notice(t("\u672A\u542F\u7528\u8868\u5934\u5E95\u8272\uFF1A\u8BF7\u5148\u5728\u8BBE\u7F6E\u4E2D\u5C06\u300C\u8868\u5934\u5E95\u8272\u300D\u8BBE\u4E3A\u4E3B\u9898\u8272\u6216\u81EA\u5B9A\u4E49\u8272", "Header background is off: set it to Theme color or Custom color in settings first"));
           return;
         }
         const added = ctrl.addHeaderBg();
-        new import_obsidian5.Notice(added ? t("\u5DF2\u6DFB\u52A0\u8868\u5934\u5E95\u8272", "Header background added") : t("\u672C\u8868\u5DF2\u6709\u8868\u5934\u5E95\u8272", "Header background already on"));
+        new import_obsidian6.Notice(added ? t("\u5DF2\u6DFB\u52A0\u8868\u5934\u5E95\u8272", "Header background added") : t("\u672C\u8868\u5DF2\u6709\u8868\u5934\u5E95\u8272", "Header background already on"));
       }
     });
     this.addCommand({
@@ -9900,11 +12117,11 @@ ${first}`, 0);
       callback: () => {
         const ctrl = getActiveTableController();
         if (!ctrl) {
-          new import_obsidian5.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
+          new import_obsidian6.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
           return;
         }
         void ctrl.styleCall((options) => new Promise((resolve) => {
-          const menu = new import_obsidian5.Menu();
+          const menu = new import_obsidian6.Menu();
           for (const o of options) {
             menu.addItem((i) => {
               i.setTitle(o.checked ? `\u2713 ${o.name}` : o.name);
@@ -9924,11 +12141,11 @@ ${first}`, 0);
       callback: () => {
         const ctrl = getActiveTableController();
         if (!ctrl) {
-          new import_obsidian5.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
+          new import_obsidian6.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
           return;
         }
         const on = ctrl.toggleZebra();
-        new import_obsidian5.Notice(on ? t("\u5DF2\u5E94\u7528\u9694\u884C\u53D8\u8272", "Zebra stripes applied") : t("\u5DF2\u53D6\u6D88\u9694\u884C\u53D8\u8272", "Zebra stripes removed"));
+        new import_obsidian6.Notice(on ? t("\u5DF2\u5E94\u7528\u9694\u884C\u53D8\u8272", "Zebra stripes applied") : t("\u5DF2\u53D6\u6D88\u9694\u884C\u53D8\u8272", "Zebra stripes removed"));
       }
     });
     this.addCommand({
@@ -9937,7 +12154,7 @@ ${first}`, 0);
       callback: () => {
         const ctrl = getActiveTableController();
         if (!ctrl) {
-          new import_obsidian5.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
+          new import_obsidian6.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
           return;
         }
         ctrl.toggleDiag();
@@ -9962,7 +12179,7 @@ ${first}`, 0);
         callback: () => {
           const ctrl = getActiveTableController();
           if (!ctrl) {
-            new import_obsidian5.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
+            new import_obsidian6.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
             return;
           }
           if (mode === "t" || mode === "m" || mode === "b")
@@ -9978,7 +12195,7 @@ ${first}`, 0);
       callback: () => {
         const ctrl = getActiveTableController();
         if (!ctrl) {
-          new import_obsidian5.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
+          new import_obsidian6.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
           return;
         }
         ctrl.pickColor();
@@ -9990,18 +12207,25 @@ ${first}`, 0);
       callback: () => {
         const td = activeWysiwygTd();
         if (!td || !execCellCommand(td)) {
-          new import_obsidian5.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
+          new import_obsidian6.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
         }
       }
     });
   }
   insertTable(ed) {
-    const source = blankSource(2, 2);
+    const dc = Math.max(8, Math.round(this.settings.defaultColWidth || 120));
+    const dr = Math.max(12, Math.round(this.settings.defaultRowHeight || 28));
+    const source = serialize({
+      mode: "OL",
+      rows: blankGrid(2, 2),
+      colWidths: [dc, dc],
+      rowHeights: [dr, dr]
+    });
     const block = "```" + LANG + "\n" + source + "\n```";
     const cur = ed.getCursor();
     const end = { line: cur.line, ch: ed.getLine(cur.line).length };
     ed.replaceRange("\n" + block + "\n", end);
-    const view = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    const view = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
     const currentMode = view?.currentMode;
     if (currentMode?.sourceMode) {
       ed.setCursor({ line: cur.line + 2, ch: 0 });
@@ -10009,15 +12233,30 @@ ${first}`, 0);
       requestInitialFocus(0, 0, source);
     }
   }
+  /** 任务6：右侧菜单（右边栏）打开时隐藏浮窗/底浮条，关闭后恢复 */
+  syncRightSidebarToolbar() {
+    if (!this.toolbar)
+      return;
+    let open = false;
+    const right = document.querySelector(".workspace-split.mod-right-split, .workspace-right");
+    if (right) {
+      open = !right.hasClass("is-collapsed") && right.getBoundingClientRect().width > 1;
+      if (open && right.querySelectorAll(".workspace-leaf").length === 0)
+        open = false;
+    }
+    document.body.classList.toggle("vt-right-sidebar-open", this.settings.hideToolbarWhenRightMenuOpen && open);
+    if (this.settings.hideToolbarWhenRightMenuOpen && open)
+      this.toolbar.hide();
+  }
   /** 获取当前活动编辑器（常驻命令用：拿不到时提示而非隐藏命令） */
   activeEditor() {
-    return this.app.workspace.activeEditor?.editor ?? this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView)?.editor ?? null;
+    return this.app.workspace.activeEditor?.editor ?? this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView)?.editor ?? null;
   }
   /** 常驻命令统一入口：确保有活动编辑器再执行 */
   runWithEditor(fn) {
     const ed = this.activeEditor();
     if (!ed) {
-      new import_obsidian5.Notice(t("\u5F53\u524D\u6CA1\u6709\u53EF\u7528\u7684\u7F16\u8F91\u5668", "No active editor"));
+      new import_obsidian6.Notice(t("\u5F53\u524D\u6CA1\u6709\u53EF\u7528\u7684\u7F16\u8F91\u5668", "No active editor"));
       return;
     }
     fn(ed);
@@ -10027,7 +12266,7 @@ ${first}`, 0);
     const info = ctx.getSectionInfo(el);
     if (!info)
       return;
-    const view = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    const view = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
     if (!view)
       return;
     const editor = view.editor;
@@ -10093,7 +12332,7 @@ ${first}`, 0);
           return false;
         const el = this.locateTableEl(key, view, doc, fenceLine);
         if (!el) {
-          new import_obsidian5.Notice(t("Vtable\uFF1A\u65B9\u5411\u952E\u5DF2\u547D\u4E2D\u8868\u683C\uFF0C\u4F46\u672A\u5B9A\u4F4D\u5230\u6E32\u67D3\u5BB9\u5668\uFF08\u8BF7\u628A\u6B64\u63D0\u793A\u53CD\u9988\u7ED9\u5F00\u53D1\u8005\uFF09", "Vtable: arrow key matched a table but its container was not found (please report this to the developer)"));
+          new import_obsidian6.Notice(t("Vtable\uFF1A\u65B9\u5411\u952E\u5DF2\u547D\u4E2D\u8868\u683C\uFF0C\u4F46\u672A\u5B9A\u4F4D\u5230\u6E32\u67D3\u5BB9\u5668\uFF08\u8BF7\u628A\u6B64\u63D0\u793A\u53CD\u9988\u7ED9\u5F00\u53D1\u8005\uFF09", "Vtable: arrow key matched a table but its container was not found (please report this to the developer)"));
           return false;
         }
         if (target === "first") {
@@ -10144,7 +12383,7 @@ ${first}`, 0);
           return;
         if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey || e.isComposing)
           return;
-        const view = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+        const view = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
         if (!view)
           return;
         const cm = view.editor.cm;
@@ -10219,7 +12458,7 @@ ${first}`, 0);
   }
   /** 删除光标上方紧邻的 vtable 代码块（光标需位于表格下方第一个空行） */
   deleteCurrentVtable(ed) {
-    const hint = () => new import_obsidian5.Notice(t("\u8BF7\u5C06\u5149\u6807\u653E\u5728\u8981\u5220\u9664\u7684 vtable \u8868\u683C\u4E0B\u65B9\u7D27\u90BB\u7684\u7A7A\u884C\u4E0A\u518D\u6267\u884C\u5220\u9664", "Put the cursor on the empty line right below the vtable block to delete it"));
+    const hint = () => new import_obsidian6.Notice(t("\u8BF7\u5C06\u5149\u6807\u653E\u5728\u8981\u5220\u9664\u7684 vtable \u8868\u683C\u4E0B\u65B9\u7D27\u90BB\u7684\u7A7A\u884C\u4E0A\u518D\u6267\u884C\u5220\u9664", "Put the cursor on the empty line right below the vtable block to delete it"));
     const cursor = ed.getCursor();
     const currentLine = cursor.line;
     if (ed.getLine(currentLine).trim() !== "") {
@@ -10247,7 +12486,7 @@ ${first}`, 0);
         break;
     }
     if (startLine === -1) {
-      new import_obsidian5.Notice(t("\u4E0A\u65B9\u672A\u627E\u5230 vtable \u4EE3\u7801\u5757", "No vtable code block found above"));
+      new import_obsidian6.Notice(t("\u4E0A\u65B9\u672A\u627E\u5230 vtable \u4EE3\u7801\u5757", "No vtable code block found above"));
       return;
     }
     ed.replaceRange("", { line: startLine, ch: 0 }, { line: endLine, ch: ed.getLine(endLine).length });
@@ -10260,7 +12499,11 @@ ${first}`, 0);
     const mdRange = findMdTable(ed);
     if (mdRange) {
       const md = ed.getRange(mdRange.from, mdRange.to);
-      const block = "```" + LANG + "\n" + mdTableToSource(md) + "\n```";
+      const block = "```" + LANG + "\n" + mdTableToSource(
+        md,
+        Math.max(8, Math.round(this.settings.defaultColWidth || 120)),
+        Math.max(12, Math.round(this.settings.defaultRowHeight || 28))
+      ) + "\n```";
       ed.replaceRange(block, mdRange.from, mdRange.to);
       return;
     }
@@ -10282,6 +12525,29 @@ ${first}`, 0);
     const md = gridToMdTable(grid, { htmlTags: this.settings.mdHtmlTags });
     ed.replaceRange(md, range.blockFrom, range.blockTo);
   }
+  /** 依据表格数据与设置生成 HTML 导出的完整样式（任务3：所有生效样式固化） */
+  htmlExportStyle(data, host) {
+    const s = this.settings;
+    const line = data.style === "off" ? null : data.style ?? (s.tblStyleEnabled && s.tblStyle !== "none" ? s.tblStyle : null);
+    let headerBg = null;
+    if (s.headerStyle !== "none" && !data.noHeaderBg) {
+      headerBg = s.headerStyle === "theme" ? (host ? resolveThemeAccent(host) : null) ?? "#4a90d9" : s.headerColor;
+    }
+    let zebraBg = null;
+    if (data.zebra !== false && (data.zebra === true || s.zebraEnabled)) {
+      zebraBg = s.zebraStyle === "theme" ? (host ? resolveThemeAccent(host) : null) ?? "#e8f0fe" : s.zebraStyle === "custom" ? s.zebraColor : "#e8f0fe";
+    }
+    return {
+      mode: data.mode,
+      colWidths: data.colWidths,
+      rowHeights: data.rowHeights,
+      radius: s.tableRadius,
+      headerBg,
+      headerFg: headerBg ? contrastTextColor(headerBg) : void 0,
+      lineStyle: line,
+      zebraBg
+    };
+  }
   /** 把光标所在的 vtable 代码块转换回 HTML 表格 */
   vtableToHtml(ed) {
     const range = findVtableBlock(ed);
@@ -10289,26 +12555,26 @@ ${first}`, 0);
       return;
     const source = ed.getRange(range.contentFrom, range.contentTo);
     const data = parseSource(source);
-    const grid = data.rows;
-    const html = gridToHtmlTable(grid);
+    const host = document.querySelector(".workspace-leaf.mod-active .cm-editor, .cm-editor");
+    const html = gridToHtmlTable(data.rows, this.htmlExportStyle(data, host));
     ed.replaceRange(html, range.blockFrom, range.blockTo);
   }
   /** 转换为图表：自动检测类型 */
   vtableToChart(ed) {
     const range = findVtableBlock(ed);
     if (!range) {
-      new import_obsidian5.Notice(t("\u672A\u627E\u5230\u53EF\u8F6C\u6362\u7684\u56FE\u8868 vtable \u6A21\u677F", "No chart template found"));
+      new import_obsidian6.Notice(t("\u672A\u627E\u5230\u53EF\u8F6C\u6362\u7684\u56FE\u8868 vtable \u6A21\u677F", "No chart template found"));
       return;
     }
     const source = ed.getRange(range.contentFrom, range.contentTo);
     const grid = parseSource(source).rows;
     if (!detectChartType(grid)) {
-      new import_obsidian5.Notice(t("\u4E0D\u662F\u6709\u6548\u7684\u56FE\u8868\u6A21\u677F\uFF08\u8868\u5934\u5E94\u4E3A vbarchart / vpie / vline\uFF09", "Not a valid chart template (header must be vbarchart / vpie / vline)"));
+      new import_obsidian6.Notice(t("\u4E0D\u662F\u6709\u6548\u7684\u56FE\u8868\u6A21\u677F\uFF08\u8868\u5934\u5E94\u4E3A vbarchart / vpie / vline\uFF09", "Not a valid chart template (header must be vbarchart / vpie / vline)"));
       return;
     }
     const output = gridToChart(grid);
     if (!output) {
-      new import_obsidian5.Notice(t("\u8868\u683C\u5F62\u5F0F\u4E0D\u89C4\u8303\uFF1A\u6570\u636E\u884C\u7F3A\u5931\u6216\u683C\u5F0F\u6709\u8BEF", "Malformed table: data rows missing or invalid"));
+      new import_obsidian6.Notice(t("\u8868\u683C\u5F62\u5F0F\u4E0D\u89C4\u8303\uFF1A\u6570\u636E\u884C\u7F3A\u5931\u6216\u683C\u5F0F\u6709\u8BEF", "Malformed table: data rows missing or invalid"));
       return;
     }
     const insertLine = range.blockTo.line;
@@ -10318,7 +12584,7 @@ ${first}`, 0);
   selectVtableAbove(ed) {
     const block = findVtableBlockAbove(ed);
     if (!block) {
-      new import_obsidian5.Notice(t("\u4E0A\u65B9\u672A\u627E\u5230 vtable \u8868\u683C", "No vtable table found above"));
+      new import_obsidian6.Notice(t("\u4E0A\u65B9\u672A\u627E\u5230 vtable \u8868\u683C", "No vtable table found above"));
       return;
     }
     ed.setSelection(block.blockFrom, block.blockTo);
@@ -10326,7 +12592,7 @@ ${first}`, 0);
   }
   /** 将新的表格源文本写回代码块内部（围栏之间的行） */
   writeBack(el, ctx, newSource) {
-    const view = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    const view = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
     if (!view)
       return;
     const editor = view.editor;
@@ -10338,7 +12604,7 @@ ${first}`, 0);
     if (!info)
       info = this.locateBlockByDom(el, view);
     if (!info) {
-      new import_obsidian5.Notice(t("\u65E0\u6CD5\u5B9A\u4F4D\u8868\u683C\u5728\u6587\u6863\u4E2D\u7684\u4F4D\u7F6E\uFF0C\u672C\u6B21\u66F4\u6539\u6682\u672A\u5199\u5165\u6587\u4EF6", "Vtable: table position in the document not found; this change was not written to file"));
+      new import_obsidian6.Notice(t("\u65E0\u6CD5\u5B9A\u4F4D\u8868\u683C\u5728\u6587\u6863\u4E2D\u7684\u4F4D\u7F6E\uFF0C\u672C\u6B21\u66F4\u6539\u6682\u672A\u5199\u5165\u6587\u4EF6", "Vtable: table position in the document not found; this change was not written to file"));
       return;
     }
     const scroller = el.closest(".cm-scroller");
@@ -10397,7 +12663,7 @@ ${first}`, 0);
     const info = ctx.getSectionInfo(el);
     if (!info)
       return;
-    const view = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    const view = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
     if (!view)
       return;
     const editor = view.editor;
@@ -10410,13 +12676,15 @@ ${first}`, 0);
     const info = ctx.getSectionInfo(el);
     if (!info)
       return;
-    const view = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    const view = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
     if (!view)
       return;
     const editor = view.editor;
+    const source = editor.getRange({ line: info.lineStart + 1, ch: 0 }, { line: info.lineEnd, ch: 0 });
+    const data = parseSource(source);
     const from = { line: info.lineStart, ch: 0 };
     const to = { line: info.lineEnd, ch: editor.getLine(info.lineEnd).length };
-    editor.replaceRange(gridToHtmlTable(grid), from, to);
+    editor.replaceRange(gridToHtmlTable(grid, this.htmlExportStyle(data, el)), from, to);
   }
   /** 通过 Obsidian API 解析 ![[linkText]] 为可用的图片 URL */
   resolveImage(linkText, sourcePath) {
@@ -10429,7 +12697,7 @@ ${first}`, 0);
     await this.saveData(this.settings);
   }
 };
-var VtSettingTab = class extends import_obsidian5.PluginSettingTab {
+var VtSettingTab = class extends import_obsidian6.PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
     /** 右键菜单文本框未保存缓冲：update() 重跑 render 回调时保住用户未点保存的输入 */
@@ -10502,16 +12770,22 @@ var VtSettingTab = class extends import_obsidian5.PluginSettingTab {
     host.empty();
     const section = host.createEl("details", { cls: "vt-style-section" });
     section.createEl("summary", { text: t("\u4F53\u9A8C\u81EA\u5B9A\u4E49", "Experience customization") });
-    new import_obsidian5.Setting(section).setName(t("\u56FE\u8868\u6A21\u677F", "Chart templates")).setDesc(t("\u628A\u5BF9\u5E94\u8BED\u8A00\u7684\u56FE\u8868\u6A21\u677F\uFF08\u67F1\u72B6\u56FE/\u997C\u56FE/\u6298\u7EBF\u56FE\uFF09\u6DFB\u52A0\u5230\u6A21\u677F\u6587\u4EF6\u5939\uFF0C\u5199\u5165\u68C0\u6D4B\u5230\u7684\u6A21\u677F\u76EE\u5F55\u3002", "Add the chart templates (bar/pie/line) in the chosen language to the detected templates folder.")).addButton((b) => b.setButtonText("+\u4E2D\u6587\u56FE\u8868\u6A21\u677F").onClick(() => {
-      this.plugin.addChartTemplates("zh").catch(() => new import_obsidian5.Notice(t("\u56FE\u8868\u6A21\u677F\u6DFB\u52A0\u5931\u8D25", "Failed to add chart templates")));
+    new import_obsidian6.Setting(section).setName(t("\u56FE\u8868\u6A21\u677F", "Chart templates")).setDesc(t("\u628A\u5BF9\u5E94\u8BED\u8A00\u7684\u56FE\u8868\u6A21\u677F\uFF08\u67F1\u72B6\u56FE/\u997C\u56FE/\u6298\u7EBF\u56FE\uFF09\u6DFB\u52A0\u5230\u6A21\u677F\u6587\u4EF6\u5939\uFF0C\u5199\u5165\u68C0\u6D4B\u5230\u7684\u6A21\u677F\u76EE\u5F55\u3002", "Add the chart templates (bar/pie/line) in the chosen language to the detected templates folder.")).addButton((b) => b.setButtonText("+\u4E2D\u6587\u56FE\u8868\u6A21\u677F").onClick(() => {
+      this.plugin.addChartTemplates("zh").catch(() => new import_obsidian6.Notice(t("\u56FE\u8868\u6A21\u677F\u6DFB\u52A0\u5931\u8D25", "Failed to add chart templates")));
     })).addButton((b) => b.setButtonText("+\u82F1\u6587\u56FE\u8868\u6A21\u677F").onClick(() => {
-      this.plugin.addChartTemplates("en").catch(() => new import_obsidian5.Notice(t("\u56FE\u8868\u6A21\u677F\u6DFB\u52A0\u5931\u8D25", "Failed to add chart templates")));
+      this.plugin.addChartTemplates("en").catch(() => new import_obsidian6.Notice(t("\u56FE\u8868\u6A21\u677F\u6DFB\u52A0\u5931\u8D25", "Failed to add chart templates")));
     }));
     const addToggle = (name, nameEn, desc, descEn, key) => {
-      new import_obsidian5.Setting(section).setName(t(name, nameEn)).setDesc(t(desc, descEn)).addToggle((tg) => tg.setValue(this.plugin.settings[key] ?? false).onChange(async (value) => {
+      new import_obsidian6.Setting(section).setName(t(name, nameEn)).setDesc(t(desc, descEn)).addToggle((tg) => tg.setValue(this.plugin.settings[key] ?? false).onChange(async (value) => {
         this.plugin.settings[key] = value;
         await this.plugin.saveSettings();
-        if (key === "uiLang") {
+        if (key === "hideToolbarWhenRightMenuOpen")
+          this.plugin.syncRightSidebarToolbar();
+        if (key === "useBottomBar")
+          this.plugin.toolbar.setBottomBar(value);
+        if (key === "noColorFontWrapper") {
+          this.plugin.toolbar.setNoWrapper(value);
+          refreshAllTableAppearance();
         }
       }));
     };
@@ -10571,6 +12845,101 @@ var VtSettingTab = class extends import_obsidian5.PluginSettingTab {
       "When on, moving a cell in a sort moves its entire row (row-level moves); off by default \u2014 only the selected cells of the column move. Full-row sorting is unavailable when rows contain vertically merged cells.",
       "enableSortFullRow"
     );
+    addToggle(
+      "\u4E2D\u952E\u62D6\u52A8\u6A2A\u5411\u6EDA\u52A8",
+      "Middle-drag horizontal scroll",
+      "\u6309\u4F4F\u9F20\u6807\u4E2D\u952E\u62D6\u52A8\u5373\u53EF\u5FEB\u901F\u5DE6\u53F3\u6EDA\u52A8\u5BBD\u8868\u3002",
+      "Hold and drag the middle mouse button to quickly scroll wide tables horizontally.",
+      "enableMiddleDragScroll"
+    );
+    addToggle(
+      "\u52A0\u53F7\u62D6\u62FD\u6279\u91CF\u6269\u5C55",
+      "Plus-button drag expansion",
+      "\u6309\u4F4F\u5E95\u90E8/\u53F3\u4FA7\u52A0\u53F7\u62D6\u52A8\u8D85\u8FC7 0.75 \u683C\u5373\u53EF\u9884\u89C8\u5E76\u4E00\u6B21\u6DFB\u52A0\u591A\u884C/\u5217\u3002",
+      "Hold the bottom/right plus button and drag beyond 0.75 of a cell to preview and add multiple rows/columns at once.",
+      "enablePlusDragExpand"
+    );
+    addToggle(
+      "\u53F3\u4FA7\u83DC\u5355\u6253\u5F00\u65F6\u9690\u85CF\u6D6E\u7A97",
+      "Hide toolbar when right sidebar is open",
+      "\u5F00\u542F\u540E\uFF0C\u53EA\u8981\u53F3\u4FA7\u8FB9\u680F\u83DC\u5355\u5904\u4E8E\u6253\u5F00\u72B6\u6001\uFF0C\u6D6E\u52A8\u5DE5\u5177\u680F\u5C31\u4E0D\u663E\u793A\uFF1B\u5173\u95ED\u540E\u6062\u590D\u663E\u793A\u3002",
+      "When on, the floating toolbar hides while the right sidebar is open; otherwise it stays visible.",
+      "hideToolbarWhenRightMenuOpen"
+    );
+    addToggle(
+      "\u79FB\u52A8\u7AEF\u81EA\u52A8\u586B\u5145\u67C4",
+      "Mobile fill handle",
+      "\u79FB\u52A8\u7AEF\u5355\u72EC\u5F00\u5173\uFF1A\u5173\u95ED\u540E\u624B\u673A\u4E0A\u4E0D\u663E\u793A\u81EA\u52A8\u586B\u5145\u67C4\uFF08\u684C\u9762\u7AEF\u4E0D\u53D7\u5F71\u54CD\uFF09\u3002",
+      "Mobile-only switch: turn off to hide the auto fill handle on phones (desktop unaffected).",
+      "enableMobileFillHandle"
+    );
+    addToggle(
+      "\u5E95\u90E8\u5DE5\u5177\u680F",
+      "Bottom toolbar",
+      "\u7528\u8D34\u8FD1\u5B98\u65B9\u98CE\u683C\u7684\u5E95\u90E8\u5DE5\u5177\u680F\u66FF\u4EE3\u6D6E\u52A8\u5DE5\u5177\u680F\uFF0C\u53EF\u5DE6\u53F3\u6ED1\u52A8\u67E5\u770B\u66F4\u591A\u529F\u80FD\u3002",
+      "Replace the floating toolbar with an Obsidian-style bottom toolbar that slides horizontally for more actions.",
+      "useBottomBar"
+    );
+    addToggle(
+      "\u989C\u8272/\u5B57\u53F7\u65E0\u5305\u88F9",
+      "No wrapper for color & font size",
+      "\u5F00\u542F\u540E\u989C\u8272\u4E0E\u5B57\u53F7\u6807\u7B7E\u6C38\u4E0D\u663E\u793A\u5305\u88F9\u3001\u65E0\u6CD5\u624B\u52A8\u7F16\u8F91\u5305\u88F9\uFF1B\u5173\u95ED\u5219\u6CBF\u7528\u539F\u6765\u7684\u6807\u7B7E\u7F16\u8F91\u903B\u8F91\u3002",
+      "When on, color and font-size tags never show wrappers and cannot be edited manually; when off, the original logic applies.",
+      "noColorFontWrapper"
+    );
+    const addSlider = (name, nameEn, desc, descEn, key, min, max, step) => {
+      new import_obsidian6.Setting(section).setName(t(name, nameEn)).setDesc(t(desc, descEn)).addSlider((s) => s.setLimits(min, max, step).setValue(this.plugin.settings[key] ?? 0).onChange(async (value) => {
+        this.plugin.settings[key] = value;
+        await this.plugin.saveSettings();
+        if (key === "defaultColWidth" || key === "defaultRowHeight") {
+          this.plugin.toolbar.setDefaultSizes(
+            Math.max(8, Math.round(this.plugin.settings.defaultColWidth || 120)),
+            Math.max(12, Math.round(this.plugin.settings.defaultRowHeight || 28))
+          );
+        }
+        refreshAllTableAppearance();
+      }));
+    };
+    addSlider(
+      "RC \u6700\u5C0F\u5217\u5BBD",
+      "RC minimum column width",
+      "RC \u6A21\u5F0F\u62D6\u52A8\u5217\u5BBD\u65F6\u7684\u6700\u5C0F\u5BBD\u5EA6\uFF08\u50CF\u7D20\uFF09\u3002\u65B0\u5EFA\u884C\u5217\u4E0D\u53D7\u6B64\u9650\u5236\u3002",
+      "Minimum column width in RC mode when dragging (pixels). New rows/columns are not affected.",
+      "rcMinColWidth",
+      20,
+      120,
+      1
+    );
+    addSlider(
+      "RC \u6700\u5C0F\u884C\u9AD8",
+      "RC minimum row height",
+      "RC \u6A21\u5F0F\u62D6\u52A8\u884C\u9AD8\u65F6\u7684\u6700\u5C0F\u9AD8\u5EA6\uFF08\u50CF\u7D20\uFF09\u3002\u65B0\u5EFA\u884C\u5217\u4E0D\u53D7\u6B64\u9650\u5236\u3002",
+      "Minimum row height in RC mode when dragging (pixels). New rows/columns are not affected.",
+      "rcMinRowHeight",
+      16,
+      80,
+      1
+    );
+    addSlider(
+      "\u65B0\u5EFA\u8868\u683C\u9ED8\u8BA4\u5217\u5BBD",
+      "Default column width for new tables",
+      "\u65B0\u5EFA\u8868\u683C\u65F6\u6BCF\u5217\u7684\u521D\u59CB\u5BBD\u5EA6\uFF08\u50CF\u7D20\uFF09\uFF0C\u4E0D\u4F1A\u4F4E\u4E8E\u4E00\u4E2A\u6807\u51C6\u5B57\u7B26\u5BBD\u5EA6\u3002",
+      "Initial width of each column in a new table (pixels), never below one standard character width.",
+      "defaultColWidth",
+      40,
+      400,
+      4
+    );
+    addSlider(
+      "\u65B0\u5EFA\u8868\u683C\u9ED8\u8BA4\u884C\u9AD8",
+      "Default row height for new tables",
+      "\u65B0\u5EFA\u8868\u683C\u65F6\u6BCF\u884C\u7684\u521D\u59CB\u9AD8\u5EA6\uFF08\u50CF\u7D20\uFF09\uFF0C\u4E0D\u4F1A\u4F4E\u4E8E\u4E00\u4E2A\u6807\u51C6\u5B57\u7B26\u9AD8\u5EA6\u3002",
+      "Initial height of each row in a new table (pixels), never below one standard character height.",
+      "defaultRowHeight",
+      18,
+      120,
+      2
+    );
   }
   /** 声明式控件读写：key 直绑 plugin.settings；变更副作用按 key 分派 */
   getControlValue(key) {
@@ -10591,12 +12960,12 @@ var VtSettingTab = class extends import_obsidian5.PluginSettingTab {
     host.empty();
     const styleSection = host.createEl("details", { cls: "vt-style-section" });
     styleSection.createEl("summary", { text: t("\u8868\u683C\u6837\u5F0F", "Table style") });
-    new import_obsidian5.Setting(styleSection).setName(t("\u8868\u683C\u5916\u6846\u5706\u89D2", "Table corner radius")).setDesc(t("\u62D6\u52A8\u8C03\u6574\u8868\u683C\u56DB\u4E2A\u5916\u89D2\u7684\u5706\u89D2\u5927\u5C0F\uFF0C0 \u4E3A\u76F4\u89D2\u3002\u4FEE\u6539\u540E\u5BF9\u6240\u6709\u5DF2\u6253\u5F00\u7684\u8868\u683C\u5373\u65F6\u751F\u6548\uFF08\u5168\u5C40\u8BBE\u7F6E\uFF0C\u4E0D\u80FD\u5BF9\u5355\u4E2A\u8868\u683C\u53D6\u6D88\uFF09\u3002", "Rounded corners of the table outline, 0 = square. Applies to all open tables immediately (global only, cannot be disabled per table).")).addSlider((s) => s.setLimits(0, 20, 1).setValue(this.plugin.settings.tableRadius).onChange(async (value) => {
+    new import_obsidian6.Setting(styleSection).setName(t("\u8868\u683C\u5916\u6846\u5706\u89D2", "Table corner radius")).setDesc(t("\u62D6\u52A8\u8C03\u6574\u8868\u683C\u56DB\u4E2A\u5916\u89D2\u7684\u5706\u89D2\u5927\u5C0F\uFF0C0 \u4E3A\u76F4\u89D2\u3002\u4FEE\u6539\u540E\u5BF9\u6240\u6709\u5DF2\u6253\u5F00\u7684\u8868\u683C\u5373\u65F6\u751F\u6548\uFF08\u5168\u5C40\u8BBE\u7F6E\uFF0C\u4E0D\u80FD\u5BF9\u5355\u4E2A\u8868\u683C\u53D6\u6D88\uFF09\u3002", "Rounded corners of the table outline, 0 = square. Applies to all open tables immediately (global only, cannot be disabled per table).")).addSlider((s) => s.setLimits(0, 20, 1).setValue(this.plugin.settings.tableRadius).onChange(async (value) => {
       this.plugin.settings.tableRadius = value;
       await this.plugin.saveSettings();
       refreshAllTableAppearance();
     }));
-    new import_obsidian5.Setting(styleSection).setName(t("\u8868\u5934\u5E95\u8272", "Header background")).setDesc(t("\u4E3B\u9898\u8272\u4F1A\u81EA\u52A8\u9002\u914D\u6587\u5B57\u989C\u8272\uFF08\u5E95\u8272\u6DF1\u5219\u767D\u5B57\uFF0C\u6D45\u5219\u9ED1\u5B57\uFF09\uFF1B\u7B2C\u4E00\u884C\u53C2\u4E0E\u4E0A\u4E0B\u5408\u5E76\u65F6\u5E95\u8272\u81EA\u52A8\u505C\u7528\u3002", "Theme color adapts text color automatically; disabled while the first row participates in vertical merges.")).addDropdown((d) => d.addOptions({
+    new import_obsidian6.Setting(styleSection).setName(t("\u8868\u5934\u5E95\u8272", "Header background")).setDesc(t("\u4E3B\u9898\u8272\u4F1A\u81EA\u52A8\u9002\u914D\u6587\u5B57\u989C\u8272\uFF08\u5E95\u8272\u6DF1\u5219\u767D\u5B57\uFF0C\u6D45\u5219\u9ED1\u5B57\uFF09\uFF1B\u7B2C\u4E00\u884C\u53C2\u4E0E\u4E0A\u4E0B\u5408\u5E76\u65F6\u5E95\u8272\u81EA\u52A8\u505C\u7528\u3002", "Theme color adapts text color automatically; disabled while the first row participates in vertical merges.")).addDropdown((d) => d.addOptions({
       "none": t("\u65E0\u8868\u5934\u5E95\u8272\uFF08\u9ED8\u8BA4\uFF09", "None (default)"),
       "theme": t("\u4E3B\u9898\u8272", "Theme color"),
       "custom": t("\u81EA\u5B9A\u4E49\u989C\u8272", "Custom color")
@@ -10607,7 +12976,7 @@ var VtSettingTab = class extends import_obsidian5.PluginSettingTab {
       this.buildStyleSection(host);
     }));
     if (this.plugin.settings.headerStyle === "custom") {
-      const colorSetting = new import_obsidian5.Setting(styleSection).setName(t("\u81EA\u5B9A\u4E49\u8868\u5934\u989C\u8272", "Custom header color")).setDesc(t("\u586B\u5199\u5341\u516D\u8FDB\u5236\u989C\u8272\u7F16\u7801\uFF0C\u5982 #4a90d9", "Hex color, e.g. #4a90d9"));
+      const colorSetting = new import_obsidian6.Setting(styleSection).setName(t("\u81EA\u5B9A\u4E49\u8868\u5934\u989C\u8272", "Custom header color")).setDesc(t("\u586B\u5199\u5341\u516D\u8FDB\u5236\u989C\u8272\u7F16\u7801\uFF0C\u5982 #4a90d9", "Hex color, e.g. #4a90d9"));
       const preview = createSpan();
       preview.className = "vt-color-preview";
       preview.style.background = this.plugin.settings.headerColor;
@@ -10621,7 +12990,7 @@ var VtSettingTab = class extends import_obsidian5.PluginSettingTab {
         }
       }));
     }
-    new import_obsidian5.Setting(styleSection).setName(t("\u8868\u683C\u7EBF\u98CE\u683C", "Table line style")).setDesc(t("\u4E09\u7EBF\u8868=\u9876\u7EBF/\u8868\u5934\u4E0B\u7EBF/\u5E95\u7EBF\uFF1B\u65E0\u683C\u7EBF=\u6CA1\u6709\u4EFB\u4F55\u683C\u7EBF\uFF1B\u5168\u6A2A\u7EBF=\u53EA\u4FDD\u7559\u6A2A\u7EBF\u3002\u4EC5\u663E\u793A\u6001\u5E94\u7528\uFF0C\u7F16\u8F91\u5355\u5143\u683C\u65F6\u4FDD\u6301\u539F\u72B6\u3002", "Three-line / no grid / horizontal-only. Applied when not editing cells.")).addDropdown((d) => d.addOptions({
+    new import_obsidian6.Setting(styleSection).setName(t("\u8868\u683C\u7EBF\u98CE\u683C", "Table line style")).setDesc(t("\u4E09\u7EBF\u8868=\u9876\u7EBF/\u8868\u5934\u4E0B\u7EBF/\u5E95\u7EBF\uFF1B\u65E0\u683C\u7EBF=\u6CA1\u6709\u4EFB\u4F55\u683C\u7EBF\uFF1B\u5168\u6A2A\u7EBF=\u53EA\u4FDD\u7559\u6A2A\u7EBF\u3002\u4EC5\u663E\u793A\u6001\u5E94\u7528\uFF0C\u7F16\u8F91\u5355\u5143\u683C\u65F6\u4FDD\u6301\u539F\u72B6\u3002", "Three-line / no grid / horizontal-only. Applied when not editing cells.")).addDropdown((d) => d.addOptions({
       "none": t("\u65E0\uFF08\u9ED8\u8BA4\uFF09", "None (default)"),
       "three": t("\u4E09\u7EBF\u8868", "Three-line table"),
       "noline": t("\u65E0\u683C\u7EBF", "No grid lines"),
@@ -10635,7 +13004,7 @@ var VtSettingTab = class extends import_obsidian5.PluginSettingTab {
       await this.plugin.saveSettings();
       refreshAllTableAppearance();
     }));
-    new import_obsidian5.Setting(styleSection).setName(t("\u9694\u884C\u53D8\u8272", "Zebra stripes")).setDesc(t("\u6BCF\u9694\u4E00\u884C\u81EA\u52A8\u586B\u8272\uFF08\u53EF\u88AB\u5355\u683C\u5E95\u8272\u8986\u76D6\uFF09\u3002\u542F\u7528\u8868\u5934\u5E95\u8272\u65F6\u4ECE\u7B2C 3 \u884C\u5F00\u59CB\u3002\u547D\u4EE4\u300C\u9694\u884C\u53D8\u8272\u6837\u5F0F\u300D\u4F7F\u7528\u8FD9\u91CC\u6700\u540E\u4E00\u6B21\u8BBE\u7F6E\u7684\u989C\u8272\u3002", 'Fills every other row (single-cell colors still win). Starts at row 3 when the header background is on. The "Zebra stripe style" command uses the last color configured here.')).addDropdown((d) => d.addOptions({
+    new import_obsidian6.Setting(styleSection).setName(t("\u9694\u884C\u53D8\u8272", "Zebra stripes")).setDesc(t("\u6BCF\u9694\u4E00\u884C\u81EA\u52A8\u586B\u8272\uFF08\u53EF\u88AB\u5355\u683C\u5E95\u8272\u8986\u76D6\uFF09\u3002\u542F\u7528\u8868\u5934\u5E95\u8272\u65F6\u4ECE\u7B2C 3 \u884C\u5F00\u59CB\u3002\u547D\u4EE4\u300C\u9694\u884C\u53D8\u8272\u6837\u5F0F\u300D\u4F7F\u7528\u8FD9\u91CC\u6700\u540E\u4E00\u6B21\u8BBE\u7F6E\u7684\u989C\u8272\u3002", 'Fills every other row (single-cell colors still win). Starts at row 3 when the header background is on. The "Zebra stripe style" command uses the last color configured here.')).addDropdown((d) => d.addOptions({
       "none": t("\u65E0\uFF08\u547D\u4EE4\u65F6\u7528\u4E3B\u9898\u8272\uFF09", "None (command falls back to theme)"),
       "theme": t("\u4E3B\u9898\u8272", "Theme color"),
       "custom": t("\u81EA\u5B9A\u4E49\u989C\u8272", "Custom color")
@@ -10650,7 +13019,7 @@ var VtSettingTab = class extends import_obsidian5.PluginSettingTab {
       refreshAllTableAppearance();
     }));
     if (this.plugin.settings.zebraStyle === "custom") {
-      const zcSetting = new import_obsidian5.Setting(styleSection).setName(t("\u9694\u884C\u53D8\u8272\u81EA\u5B9A\u4E49\u989C\u8272", "Custom zebra color")).setDesc(t("\u586B\u5199\u5341\u516D\u8FDB\u5236\u989C\u8272\u7F16\u7801\uFF0C\u5982 #e8f0fe\u3002\u989C\u8272\u8FC7\u6DF1\u65F6\u6587\u5B57\u81EA\u52A8\u53CD\u767D\u3002", "Hex color, e.g. #e8f0fe. Dark colors get white text automatically."));
+      const zcSetting = new import_obsidian6.Setting(styleSection).setName(t("\u9694\u884C\u53D8\u8272\u81EA\u5B9A\u4E49\u989C\u8272", "Custom zebra color")).setDesc(t("\u586B\u5199\u5341\u516D\u8FDB\u5236\u989C\u8272\u7F16\u7801\uFF0C\u5982 #e8f0fe\u3002\u989C\u8272\u8FC7\u6DF1\u65F6\u6587\u5B57\u81EA\u52A8\u53CD\u767D\u3002", "Hex color, e.g. #e8f0fe. Dark colors get white text automatically."));
       const zcPreview = createSpan();
       zcPreview.className = "vt-color-preview";
       zcPreview.style.background = this.plugin.settings.zebraColor;
@@ -10664,7 +13033,7 @@ var VtSettingTab = class extends import_obsidian5.PluginSettingTab {
         }
       }));
     }
-    new import_obsidian5.Setting(styleSection).setName(t("\u5BFC\u51FA Markdown \u4FDD\u7559\u5BF9\u9F50\u4E0E\u5E95\u8272", "Keep alignment & colors in Markdown export")).setDesc(t('\u8F6C\u4E3A Markdown \u8868\u683C\u65F6\uFF0C\u7528\u5D4C\u5957 HTML \u6807\u7B7E\uFF08<center>\u3001<span style="background-color:..."> \u7B49\uFF09\u4FDD\u7559\u5355\u5143\u683C\u7684\u5BF9\u9F50\u4E0E\u5E95\u8272\u3002', 'When converting to Markdown, wrap cells in nested HTML tags (<center>, <span style="background-color:...">, etc.) to preserve alignment and colors.')).addToggle((t2) => t2.setValue(this.plugin.settings.mdHtmlTags).onChange(async (value) => {
+    new import_obsidian6.Setting(styleSection).setName(t("\u5BFC\u51FA Markdown \u4FDD\u7559\u5BF9\u9F50\u4E0E\u5E95\u8272", "Keep alignment & colors in Markdown export")).setDesc(t('\u8F6C\u4E3A Markdown \u8868\u683C\u65F6\uFF0C\u7528\u5D4C\u5957 HTML \u6807\u7B7E\uFF08<center>\u3001<span style="background-color:..."> \u7B49\uFF09\u4FDD\u7559\u5355\u5143\u683C\u7684\u5BF9\u9F50\u4E0E\u5E95\u8272\u3002', 'When converting to Markdown, wrap cells in nested HTML tags (<center>, <span style="background-color:...">, etc.) to preserve alignment and colors.')).addToggle((t2) => t2.setValue(this.plugin.settings.mdHtmlTags).onChange(async (value) => {
       this.plugin.settings.mdHtmlTags = value;
       await this.plugin.saveSettings();
     }));
@@ -10672,9 +13041,9 @@ var VtSettingTab = class extends import_obsidian5.PluginSettingTab {
   }
   /** 右键菜单自定义板块：文本框（一行一项，"---"=分隔线）+ 保存按钮 + 对照表 */
   displayContextMenuSection(containerEl) {
-    new import_obsidian5.Setting(containerEl).setName(t("\u53F3\u952E\u83DC\u5355\u81EA\u5B9A\u4E49", "Context menu customization")).setHeading();
+    new import_obsidian6.Setting(containerEl).setName(t("\u53F3\u952E\u83DC\u5355\u81EA\u5B9A\u4E49", "Context menu customization")).setHeading();
     const taRef = { el: null };
-    const taSetting = new import_obsidian5.Setting(containerEl).setName(t("\u83DC\u5355\u7ED3\u6784\uFF08\u6587\u672C\u65B9\u5F0F\uFF09", "Menu layout (text)")).setDesc(t(
+    const taSetting = new import_obsidian6.Setting(containerEl).setName(t("\u83DC\u5355\u7ED3\u6784\uFF08\u6587\u672C\u65B9\u5F0F\uFF09", "Menu layout (text)")).setDesc(t(
       '\u4E00\u884C\u4EE3\u8868\u83DC\u5355\u91CC\u7684\u4E00\u884C\uFF1B"---" \u4EE3\u8868\u5206\u9694\u7EBF\uFF1B"cmd:\u547D\u4EE4id" \u4EE3\u8868\u4EFB\u610F Obsidian \u547D\u4EE4\uFF1B"\u52A8\u4F5Cid|\u56FE\u6807\u540D" \u53EF\u81EA\u5B9A\u4E49\u56FE\u6807\uFF08\u56FE\u6807\u90E8\u5206\u53EF\u7701\u7565\uFF09\u3002\u4FEE\u6539\u540E\u8BF7\u70B9\u51FB\u4E0B\u65B9\u4FDD\u5B58\u6309\u94AE\u3002',
       'One menu row per line; "---" = separator; "cmd:commandId" = any Obsidian command; "actionId|iconName" overrides the icon. Press Save below to apply.'
     )).then((s) => {
@@ -10688,13 +13057,13 @@ var VtSettingTab = class extends import_obsidian5.PluginSettingTab {
     ta.addEventListener("input", () => {
       this.menuTaBuf = ta.value;
     });
-    new import_obsidian5.Setting(containerEl).setName(t("\u4FDD\u5B58\u83DC\u5355\u914D\u7F6E", "Save menu layout")).setDesc(t("\u70B9\u51FB\u4FDD\u5B58\u540E\u7ACB\u5373\u5BF9\u6240\u6709\u8868\u683C\u751F\u6548\uFF1B\u672A\u4FDD\u5B58\u7684\u4FEE\u6539\u5728\u5173\u95ED\u8BBE\u7F6E\u540E\u4E22\u5F03\u3002", "Applies to all tables immediately; unsaved edits are discarded when settings close.")).addButton((b) => b.setButtonText(t("\u4FDD\u5B58", "Save")).setCta().onClick(async () => {
+    new import_obsidian6.Setting(containerEl).setName(t("\u4FDD\u5B58\u83DC\u5355\u914D\u7F6E", "Save menu layout")).setDesc(t("\u70B9\u51FB\u4FDD\u5B58\u540E\u7ACB\u5373\u5BF9\u6240\u6709\u8868\u683C\u751F\u6548\uFF1B\u672A\u4FDD\u5B58\u7684\u4FEE\u6539\u5728\u5173\u95ED\u8BBE\u7F6E\u540E\u4E22\u5F03\u3002", "Applies to all tables immediately; unsaved edits are discarded when settings close.")).addButton((b) => b.setButtonText(t("\u4FDD\u5B58", "Save")).setCta().onClick(async () => {
       if (!taRef.el)
         return;
       this.plugin.settings.contextMenu = taRef.el.value;
       this.menuTaBuf = null;
       await this.plugin.saveSettings();
-      new import_obsidian5.Notice(t("\u53F3\u952E\u83DC\u5355\u914D\u7F6E\u5DF2\u4FDD\u5B58", "Context menu saved"));
+      new import_obsidian6.Notice(t("\u53F3\u952E\u83DC\u5355\u914D\u7F6E\u5DF2\u4FDD\u5B58", "Context menu saved"));
     }));
     const wrap = containerEl.createDiv({ cls: "vt-menu-lookup" });
     wrap.createDiv({
@@ -10728,7 +13097,7 @@ var VtSettingTab = class extends import_obsidian5.PluginSettingTab {
           cls: "vt-icon-cell" + (name === cur ? " is-selected" : ""),
           attr: { title: name, "aria-label": name }
         });
-        (0, import_obsidian5.setIcon)(cell2, name);
+        (0, import_obsidian6.setIcon)(cell2, name);
         cell2.addEventListener("click", () => {
           genIcon.value = name;
           if (selectedLine)
@@ -10748,7 +13117,7 @@ var VtSettingTab = class extends import_obsidian5.PluginSettingTab {
       const icon = genIcon.value.trim();
       const line = icon ? `${selectedLine}|${icon}` : selectedLine;
       void navigator.clipboard?.writeText(line);
-      new import_obsidian5.Notice(t("\u5DF2\u590D\u5236\uFF0C\u8BF7\u7C98\u8D34\u5230\u4E0A\u65B9\u6587\u672C\u6846", "Copied \u2014 paste it into the box above"));
+      new import_obsidian6.Notice(t("\u5DF2\u590D\u5236\uFF0C\u8BF7\u7C98\u8D34\u5230\u4E0A\u65B9\u6587\u672C\u6846", "Copied \u2014 paste it into the box above"));
     });
     const sources = [];
     for (const [id, act] of Object.entries(VT_MENU_ACTIONS)) {
@@ -10835,6 +13204,10 @@ function findHtmlTable(ed) {
   }
   if (end === -1 || cur > end)
     return null;
+  if (start > 0 && /data-vt-export\s*=/.test(ed.getLine(start - 1)))
+    start -= 1;
+  if (end + 1 < n && ed.getLine(end + 1).trim() === "</div>")
+    end += 1;
   return { from: { line: start, ch: 0 }, to: { line: end, ch: ed.getLine(end).length } };
 }
 function findMdTable(ed) {
@@ -10922,7 +13295,7 @@ function findVtableBlockAbove(ed) {
   }
   return best;
 }
-var VtDonationModal = class extends import_obsidian5.Modal {
+var VtDonationModal = class extends import_obsidian6.Modal {
   onOpen() {
     this.modalEl.addClass("vt-donation-modal");
     const { contentEl } = this;
@@ -10932,7 +13305,7 @@ var VtDonationModal = class extends import_obsidian5.Modal {
       cls: "clickable-icon vt-donation-back-btn",
       attr: { "aria-label": t("\u8FD4\u56DE", "Back") }
     });
-    (0, import_obsidian5.setIcon)(backBtn, "arrow-left");
+    (0, import_obsidian6.setIcon)(backBtn, "arrow-left");
     backBtn.addEventListener("click", () => this.close());
     const img = contentEl.createEl("img", { cls: "vt-donation-img" });
     img.src = WECHAT_QR_BASE64;
@@ -10942,7 +13315,7 @@ var VtDonationModal = class extends import_obsidian5.Modal {
     this.contentEl.empty();
   }
 };
-var VtColorModal = class extends import_obsidian5.Modal {
+var VtColorModal = class extends import_obsidian6.Modal {
   constructor(app, initial, onOk) {
     super(app);
     this.selected = null;
@@ -10985,7 +13358,7 @@ var VtColorModal = class extends import_obsidian5.Modal {
     }
     const clear = grid.createEl("button", { cls: "vt-color-swatch vt-color-clear" });
     clear.title = "\u65E0\u586B\u5145";
-    (0, import_obsidian5.setIcon)(clear, "paintbrush");
+    (0, import_obsidian6.setIcon)(clear, "paintbrush");
     clear.addEventListener("click", () => select(clear, null));
     swatches.push(clear);
     if (!this.selected)
@@ -11017,7 +13390,7 @@ var VtColorModal = class extends import_obsidian5.Modal {
   confirm() {
     const v = this.inputEl.value.trim();
     if (v && !CSS.supports("background-color", v)) {
-      new import_obsidian5.Notice(t("\u65E0\u6548\u7684\u989C\u8272\u7F16\u7801", "Invalid color code"));
+      new import_obsidian6.Notice(t("\u65E0\u6548\u7684\u989C\u8272\u7F16\u7801", "Invalid color code"));
       return;
     }
     this.close();

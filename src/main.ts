@@ -6,8 +6,10 @@ import type { Extension, Text } from '@codemirror/state';
 import {
         blankSource, mdTableToSource, htmlTableToSource,
         parseSource, gridToMdTable, gridToHtmlTable, Grid,
+        blankGrid, serialize,
+        type HtmlExportStyle,
 } from './builder';
-import { renderBlock, getActiveTableController, requestInitialFocus, noteScrollAnchor, refreshAllTableAppearance, DEFAULT_CONTEXT_MENU } from './render';
+import { renderBlock, getActiveTableController, flushAllTableControllers, requestInitialFocus, noteScrollAnchor, refreshAllTableAppearance, DEFAULT_CONTEXT_MENU, effTblStyle, effZebra, zebraTintOf, contrastTextColor, resolveThemeAccent } from './render';
 import { setUiLang, t, REPO_URL, barLegend } from './i18n';
 import { VT_MENU_ACTIONS } from './render';
 import { LUCIDE_ICONS } from './icons';
@@ -58,6 +60,26 @@ export interface VtSettings {
         /** 整行排序（2026-11-18 题4）：开 = 排序挪动某格时该格所在整行跟着挪（行间移动）；
          *  默认关 = 只挪列内被选格（原行为） */
         enableSortFullRow: boolean;
+        /** RC 拖拽最小列宽（px）：拖把手时不得低于此值；滑条限位 20–120 */
+        rcMinColWidth: number;
+        /** RC 拖拽最小行高（px）：拖把手时不得低于此值；滑条限位 16–80 */
+        rcMinRowHeight: number;
+        /** 新建表格默认列宽（px）：不低于标准字符宽度，滑条限位 40–400 */
+        defaultColWidth: number;
+        /** 新建表格默认行高（px）：不低于标准字符高度，滑条限位 18–120 */
+        defaultRowHeight: number;
+        /** 中键按住拖拽横向平移宽表 */
+        enableMiddleDragScroll: boolean;
+        /** 按住加号拖拽预览并批量扩展行/列 */
+        enablePlusDragExpand: boolean;
+        /** 右侧菜单（Obsidian 面板）打开时自动隐藏浮动工具栏 */
+        hideToolbarWhenRightMenuOpen: boolean;
+        /** 移动端自动填充柄独立开关（enableFillHandle 关闭时此项无效） */
+        enableMobileFillHandle: boolean;
+        /** 用底部工具栏替代浮动工具栏（风格贴近官方底栏，可横向滑动） */
+        useBottomBar: boolean;
+        /** 颜色与字号 HTML 标签永不显示包裹、禁止手动编辑包裹（默认开启） */
+        noColorFontWrapper: boolean;
 }
 
 const DEFAULT_SETTINGS: VtSettings = {
@@ -80,6 +102,16 @@ const DEFAULT_SETTINGS: VtSettings = {
         enableImgResize: true,
         enableSortBar: true,
         enableSortFullRow: false,
+        rcMinColWidth: 40,
+        rcMinRowHeight: 24,
+        defaultColWidth: 120,
+        defaultRowHeight: 28,
+        enableMiddleDragScroll: true,
+        enablePlusDragExpand: true,
+        hideToolbarWhenRightMenuOpen: false,
+        enableMobileFillHandle: true,
+        useBottomBar: false,
+        noColorFontWrapper: true,
 };
 
 /** 上一版内置默认菜单（识别"没改过菜单"的旧安装并升级到新默认；自定义配置原样保留） */
@@ -264,13 +296,28 @@ export default class VtPlugin extends Plugin {
                 });
                 
                 this.toolbar = new Toolbar();
+                this.toolbar.rebuild({ bottomBar: this.settings.useBottomBar, noWrapper: this.settings.noColorFontWrapper });
+                this.toolbar.setDefaultSizes(
+                        Math.max(8, Math.round(this.settings.defaultColWidth || 120)),
+                        Math.max(12, Math.round(this.settings.defaultRowHeight || 28)),
+                );
                 this.addSettingTab(new VtSettingTab(this.app, this));
 
                 // 未离焦就切阅读视图/布局变化：Obsidian 可能只隐藏编辑容器而不摘 DOM →
                 // td 不触发 blur，未失焦的编辑停留在内存 grid。layout-change 是唯一可靠的提交钩子
                 this.registerEvent(this.app.workspace.on('layout-change', () => {
-                        getActiveTableController()?.flushCommit();
+                        // bug1：所有活表都得刷——切阅读模式时 activeController 可能已被 CM 挪焦清空
+                        flushAllTableControllers();
+                        this.syncRightSidebarToolbar();
                 }));
+                // 任务6：右侧菜单开 → 浮窗消失（DOM 变更兜底：布局事件不总在折叠面板开合时触发）
+                const rightSplit = document.querySelector('.workspace-split.mod-right-split, .workspace-right');
+                if (rightSplit && typeof MutationObserver !== 'undefined') {
+                        const mo = new MutationObserver(() => this.syncRightSidebarToolbar());
+                        mo.observe(rightSplit, { attributes: true, attributeFilter: ['class', 'style'], childList: true, subtree: false });
+                        this.register(() => mo.disconnect());
+                }
+                this.syncRightSidebarToolbar();
 
 
 
@@ -387,6 +434,7 @@ export default class VtPlugin extends Plugin {
 
                 this.registerCellNavCommands();
                 this.registerModeCommands();
+                this.registerRcLayoutCommands();
                 this.registerHeaderBgCommand();
                         this.registerSelectionFormatCommands();
                 this.registerArrowIntoTable();
@@ -451,6 +499,31 @@ export default class VtPlugin extends Plugin {
                                                 return;
                                         }
                                         ctrl.setMode(mode);
+                                },
+                        });
+                }
+        }
+
+        /** RC 模式尺寸均分命令（任务11） */
+        private registerRcLayoutCommands() {
+                const defs: Array<[string, string, string, 'distributeCols' | 'distributeRows']> = [
+                        ['vt-rc-even-cols', t('平均分布列宽（RC）', 'Distribute columns evenly (RC)'),
+                                t('RC 模式下把所有列宽设为相同值（总宽不变）', 'Set all column widths equal in RC mode (total width unchanged)'), 'distributeCols'],
+                        ['vt-rc-even-rows', t('平均分布行高（RC）', 'Distribute rows evenly (RC)'),
+                                t('RC 模式下把所有行高设为相同值（总高不变）', 'Set all row heights equal in RC mode (total height unchanged)'), 'distributeRows'],
+                ];
+                for (const [id, name, _desc, method] of defs) {
+                        this.addCommand({
+                                id, name,
+                                callback: () => {
+                                        const ctrl = getActiveTableController();
+                                        if (!ctrl) {
+                                                new Notice(t('请先点击 vtable 表格中的任意单元格进入编辑状态', 'Click any cell in a vtable table first to enter edit mode'));
+                                                return;
+                                        }
+                                        if (!ctrl[method]()) {
+                                                new Notice(t('请先切换到 RC 模式', 'Switch to RC mode first'));
+                                        }
                                 },
                         });
                 }
@@ -604,7 +677,14 @@ export default class VtPlugin extends Plugin {
         }
 
         private insertTable(ed: Editor) {
-                const source = blankSource(2, 2);
+                // 默认宽高设置（任务9）：新建表格写入初始 colWidths/rowHeights，
+                // RC 首切直接采用，不因"首次捕获 DOM 宽"覆盖用户设定；OL/HS 不受影响
+                const dc = Math.max(8, Math.round(this.settings.defaultColWidth || 120));
+                const dr = Math.max(12, Math.round(this.settings.defaultRowHeight || 28));
+                const source = serialize({
+                        mode: 'OL', rows: blankGrid(2, 2),
+                        colWidths: [dc, dc], rowHeights: [dr, dr],
+                });
                 const block = '```' + LANG + '\n' + source + '\n```';
                 const cur = ed.getCursor();
                 const end: EditorPosition = { line: cur.line, ch: ed.getLine(cur.line).length };
@@ -619,6 +699,21 @@ export default class VtPlugin extends Plugin {
                         // 实时预览：表格渲染完成后自动聚焦 A1 单元格（带目标源文本，多表文档不被偷走）
                         requestInitialFocus(0, 0, source);
                 }
+        }
+
+        /** 任务6：右侧菜单（右边栏）打开时隐藏浮窗/底浮条，关闭后恢复 */
+        syncRightSidebarToolbar() {
+                if (!this.toolbar) return;
+                let open = false;
+                const right = document.querySelector<HTMLElement>('.workspace-split.mod-right-split, .workspace-right');
+                if (right) {
+                        // Obsidian 收起时给右侧 split 加 is-collapsed；展开但宽度为 0 也视为关闭
+                        open = !right.hasClass('is-collapsed') && right.getBoundingClientRect().width > 1;
+                        // 有标签但都未激活（无可见 leaf）时视为关闭
+                        if (open && right.querySelectorAll('.workspace-leaf').length === 0) open = false;
+                }
+                document.body.classList.toggle('vt-right-sidebar-open', this.settings.hideToolbarWhenRightMenuOpen && open);
+                if (this.settings.hideToolbarWhenRightMenuOpen && open) this.toolbar.hide();
         }
 
         /** 获取当前活动编辑器（常驻命令用：拿不到时提示而非隐藏命令） */
@@ -881,7 +976,9 @@ export default class VtPlugin extends Plugin {
                 const mdRange = findMdTable(ed);
                 if (mdRange) {
                         const md = ed.getRange(mdRange.from, mdRange.to);
-                        const block = '```' + LANG + '\n' + mdTableToSource(md) + '\n```';
+                        const block = '```' + LANG + '\n' + mdTableToSource(md,
+                                Math.max(8, Math.round(this.settings.defaultColWidth || 120)),
+                                Math.max(12, Math.round(this.settings.defaultRowHeight || 28))) + '\n```';
                         ed.replaceRange(block, mdRange.from, mdRange.to);
                         return;
                 }
@@ -905,14 +1002,42 @@ export default class VtPlugin extends Plugin {
                 ed.replaceRange(md, range.blockFrom, range.blockTo);
         }
 
+        /** 依据表格数据与设置生成 HTML 导出的完整样式（任务3：所有生效样式固化） */
+        private htmlExportStyle(data: ReturnType<typeof parseSource>, host?: HTMLElement | null): HtmlExportStyle {
+                const s = this.settings;
+                const line = data.style === 'off' ? null : data.style ?? (s.tblStyleEnabled && s.tblStyle !== 'none' ? s.tblStyle : null);
+                let headerBg: string | null = null;
+                if (s.headerStyle !== 'none' && !data.noHeaderBg) {
+                        headerBg = s.headerStyle === 'theme'
+                                ? (host ? resolveThemeAccent(host) : null) ?? '#4a90d9'
+                                : s.headerColor;
+                }
+                let zebraBg: string | null = null;
+                if (data.zebra !== false && (data.zebra === true || s.zebraEnabled)) {
+                        zebraBg = s.zebraStyle === 'theme'
+                                ? (host ? resolveThemeAccent(host) : null) ?? '#e8f0fe'
+                                : s.zebraStyle === 'custom' ? s.zebraColor : '#e8f0fe';
+                }
+                return {
+                        mode: data.mode,
+                        colWidths: data.colWidths,
+                        rowHeights: data.rowHeights,
+                        radius: s.tableRadius,
+                        headerBg,
+                        headerFg: headerBg ? contrastTextColor(headerBg) : undefined,
+                        lineStyle: line,
+                        zebraBg,
+                };
+        }
+
         /** 把光标所在的 vtable 代码块转换回 HTML 表格 */
         private vtableToHtml(ed: Editor) {
                 const range = findVtableBlock(ed);
                 if (!range) return;
                 const source = ed.getRange(range.contentFrom, range.contentTo);
                 const data = parseSource(source);
-                const grid = data.rows;
-                const html = gridToHtmlTable(grid);
+                const host = document.querySelector<HTMLElement>('.workspace-leaf.mod-active .cm-editor, .cm-editor');
+                const html = gridToHtmlTable(data.rows, this.htmlExportStyle(data, host));
                 ed.replaceRange(html, range.blockFrom, range.blockTo);
         }
 
@@ -1054,9 +1179,11 @@ export default class VtPlugin extends Plugin {
                 if (!view) return;
                 const editor = view.editor;
 
+                const source = editor.getRange({ line: info.lineStart + 1, ch: 0 }, { line: info.lineEnd, ch: 0 });
+                const data = parseSource(source);
                 const from: EditorPosition = { line: info.lineStart, ch: 0 };
                 const to: EditorPosition = { line: info.lineEnd, ch: editor.getLine(info.lineEnd).length };
-                editor.replaceRange(gridToHtmlTable(grid), from, to);
+                editor.replaceRange(gridToHtmlTable(grid, this.htmlExportStyle(data, el)), from, to);
         }
 
         /** 通过 Obsidian API 解析 ![[linkText]] 为可用的图片 URL */
@@ -1191,7 +1318,12 @@ class VtSettingTab extends PluginSettingTab {
                                         .onChange(async (value) => {
                                                 (this.plugin.settings as unknown as Record<string, boolean>)[key] = value;
                                                 await this.plugin.saveSettings();
-                                                if (key === 'uiLang') { /* 语言不走此路径 */ }
+                                                if (key === 'hideToolbarWhenRightMenuOpen') this.plugin.syncRightSidebarToolbar();
+                                                if (key === 'useBottomBar') this.plugin.toolbar.setBottomBar(value);
+                                                if (key === 'noColorFontWrapper') {
+                                                        this.plugin.toolbar.setNoWrapper(value);
+                                                        refreshAllTableAppearance();
+                                                }
                                         }));
                 };
 
@@ -1219,6 +1351,58 @@ class VtSettingTab extends PluginSettingTab {
                 addToggle('排序做一整行的更改', 'Sort moves whole rows',
                         '开启后，排序挪动某格时该格所在整行跟着挪（行间移动）；默认关闭时只挪列内被选格。行内有跨行合并单元格时整行排序不可用。', 'When on, moving a cell in a sort moves its entire row (row-level moves); off by default — only the selected cells of the column move. Full-row sorting is unavailable when rows contain vertically merged cells.',
                         'enableSortFullRow');
+                addToggle('中键拖动横向滚动', 'Middle-drag horizontal scroll',
+                        '按住鼠标中键拖动即可快速左右滚动宽表。', 'Hold and drag the middle mouse button to quickly scroll wide tables horizontally.',
+                        'enableMiddleDragScroll');
+                addToggle('加号拖拽批量扩展', 'Plus-button drag expansion',
+                        '按住底部/右侧加号拖动超过 0.75 格即可预览并一次添加多行/列。', 'Hold the bottom/right plus button and drag beyond 0.75 of a cell to preview and add multiple rows/columns at once.',
+                        'enablePlusDragExpand');
+                addToggle('右侧菜单打开时隐藏浮窗', 'Hide toolbar when right sidebar is open',
+                        '开启后，只要右侧边栏菜单处于打开状态，浮动工具栏就不显示；关闭后恢复显示。', 'When on, the floating toolbar hides while the right sidebar is open; otherwise it stays visible.',
+                        'hideToolbarWhenRightMenuOpen');
+                addToggle('移动端自动填充柄', 'Mobile fill handle',
+                        '移动端单独开关：关闭后手机上不显示自动填充柄（桌面端不受影响）。', 'Mobile-only switch: turn off to hide the auto fill handle on phones (desktop unaffected).',
+                        'enableMobileFillHandle');
+                addToggle('底部工具栏', 'Bottom toolbar',
+                        '用贴近官方风格的底部工具栏替代浮动工具栏，可左右滑动查看更多功能。', 'Replace the floating toolbar with an Obsidian-style bottom toolbar that slides horizontally for more actions.',
+                        'useBottomBar');
+                addToggle('颜色/字号无包裹', 'No wrapper for color & font size',
+                        '开启后颜色与字号标签永不显示包裹、无法手动编辑包裹；关闭则沿用原来的标签编辑逻辑。', 'When on, color and font-size tags never show wrappers and cannot be edited manually; when off, the original logic applies.',
+                        'noColorFontWrapper');
+
+                // ===== 尺寸自定义滑条（任务4/9）：滑条限位即硬限位，不会出现无限大/无限小 =====
+                const addSlider = (name: string, nameEn: string, desc: string, descEn: string,
+                        key: string, min: number, max: number, step: number) => {
+                        new Setting(section)
+                                .setName(t(name, nameEn))
+                                .setDesc(t(desc, descEn))
+                                .addSlider(s => s
+                                        .setLimits(min, max, step)
+                                        .setValue((this.plugin.settings as unknown as Record<string, number>)[key] ?? 0)
+                                        .onChange(async (value) => {
+                                                (this.plugin.settings as unknown as Record<string, number>)[key] = value;
+                                                await this.plugin.saveSettings();
+                                                if (key === 'defaultColWidth' || key === 'defaultRowHeight') {
+                                                        this.plugin.toolbar.setDefaultSizes(
+                                                                Math.max(8, Math.round(this.plugin.settings.defaultColWidth || 120)),
+                                                                Math.max(12, Math.round(this.plugin.settings.defaultRowHeight || 28)),
+                                                        );
+                                                }
+                                                refreshAllTableAppearance();
+                                        }));
+                };
+                addSlider('RC 最小列宽', 'RC minimum column width',
+                        'RC 模式拖动列宽时的最小宽度（像素）。新建行列不受此限制。', 'Minimum column width in RC mode when dragging (pixels). New rows/columns are not affected.',
+                        'rcMinColWidth', 20, 120, 1);
+                addSlider('RC 最小行高', 'RC minimum row height',
+                        'RC 模式拖动行高时的最小高度（像素）。新建行列不受此限制。', 'Minimum row height in RC mode when dragging (pixels). New rows/columns are not affected.',
+                        'rcMinRowHeight', 16, 80, 1);
+                addSlider('新建表格默认列宽', 'Default column width for new tables',
+                        '新建表格时每列的初始宽度（像素），不会低于一个标准字符宽度。', 'Initial width of each column in a new table (pixels), never below one standard character width.',
+                        'defaultColWidth', 40, 400, 4);
+                addSlider('新建表格默认行高', 'Default row height for new tables',
+                        '新建表格时每行的初始高度（像素），不会低于一个标准字符高度。', 'Initial height of each row in a new table (pixels), never below one standard character height.',
+                        'defaultRowHeight', 18, 120, 2);
         }
 
         /** 声明式控件读写：key 直绑 plugin.settings；变更副作用按 key 分派 */
@@ -1565,6 +1749,11 @@ function findHtmlTable(ed: Editor): { from: EditorPosition; to: EditorPosition }
                 if (/<\/table\s*>/i.test(ed.getLine(l))) { end = l; break; }
         }
         if (end === -1 || cur > end) return null;
+
+        // 问题2：圆角导出的表格外面还有一层 <div data-vt-export>（承担外框+圆角），
+        // 转换回 vtable 时把它一并吃掉，不留孤立 div 行
+        if (start > 0 && /data-vt-export\s*=/.test(ed.getLine(start - 1))) start -= 1;
+        if (end + 1 < n && ed.getLine(end + 1).trim() === '</div>') end += 1;
 
         return { from: { line: start, ch: 0 }, to: { line: end, ch: ed.getLine(end).length } };
 }

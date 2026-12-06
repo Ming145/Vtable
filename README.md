@@ -15,6 +15,7 @@ Works on desktop, iPad, and mobile.
 Anything you type in a cell renders on blur, exactly like Obsidian preview:
 
 - Markdown inline styles: `**bold**`, `*italic*`, `==highlight==`, `~~strikethrough~~`, `` `code` ``, `[links](url)`
+- `#tags` render automatically as soft-colored pills (e.g. `#todo`, `#P0`), colored by hashing the tag onto a gentle palette; HTML export carries the pill styling inline
 - Obsidian embeds: `![[image.png]]` and `![[image.png|300]]` — grab an image's corner handle while editing to resize it; the width syntax updates automatically
 - Inline math: `$E=mc^2$`
 - Checkable task lists: `- [ ]` / `- [x]` — click the checkbox in preview mode and the source updates
@@ -110,6 +111,7 @@ Turn table data into SVG charts that follow dark/light themes:
 
 - Markdown table or HTML table → Vtable
 - Vtable → Markdown table or HTML table
+  - **HTML export** is self-contained: merges, alignment, background colors, vertical alignment, RC sizes, line styles, header/zebra colors, and diagonal-split cells are all baked in as inline styles; inline Markdown inside cells (bold/italic, strikethrough, highlight, code, links, `#tags`) is rendered to real HTML rather than kept as literal text; the outer table carries the configured corner radius
 - All edits auto-save back into the code block source
 
 ### Data storage
@@ -145,7 +147,13 @@ The following shortcuts and gestures are built in and work out of the box (no co
 | Next / previous cell | Tab / Shift+Tab |
 | Move between cells (symmetric landing points) | ↑ ↓ ← → |
 
-All commands can be bound to custom hotkeys in Obsidian settings, including create, conversions, chart generation, styling, diagonal split, and mode switching. "Undo last in-cell edit" ships without a default hotkey — bind it freely in the Hotkeys settings.
+All commands can be bound to custom hotkeys in Obsidian settings. Beyond the table above, the following commands are available from the command palette (or a bound hotkey) and require you to have clicked into a cell first to enter edit mode:
+
+- **Structure**: create vtable, convert to vtable, convert vtable to Markdown / HTML / chart, select vtable above, move cell up / down / left / right, distribute columns / rows evenly (RC)
+- **Styling**: table style call (pick three-line / no-grid / horizontal-only, a single-table override), remove table styles, add header background, zebra stripe style, diagonal split cell
+- **Formatting**: align cells left / center / right, top / middle / bottom align, set cell background, undo last in-cell edit
+
+"Undo last in-cell edit" ships without a default hotkey — bind it freely in the Hotkeys settings.
 
 ### Inline code behavior
 
@@ -154,7 +162,11 @@ All commands can be bound to custom hotkeys in Obsidian settings, including crea
 
 ### Floating toolbar
 
-A two-row toolbar appears next to the focused cell: bold, italic, font size, merge/split, add/delete rows and columns, and one-click export. It can be enabled separately for desktop and mobile.
+A two-row toolbar appears next to the focused cell: bold, italic, font size, text color, merge/split, add/delete rows and columns, and one-click export. It can be enabled separately for desktop and mobile.
+
+- **Font-size slider**: the **A** button opens a font-size slider. It behaves as a continuous control — while you drag, every step updates the data and re-renders the cell live, and changes are committed on a throttle (even if you keep sliding without releasing). Releasing the thumb commits the final value. The slider does **not** vanish on a single click or release; it stays until you click anywhere outside the slider zone, so you can fine-tune freely. If a commit re-renders the table mid-drag, the in-progress slider session is re-bound automatically and focus is not yanked back to the cell.
+- **Text color**: the **C** button opens a color picker for selected text or the whole cell; combined with font size it can target just the selected fragment.
+- **Bottom toolbar**: settings can swap the floating toolbar for an Obsidian-style bottom bar (scroll horizontally for more actions), independently on desktop and mobile.
 
 ### Right-click menu
 
@@ -172,11 +184,16 @@ The context menu is fully customizable in **Settings → vtable → 右键菜单
 ### Settings
 
 - UI language (中文 / English; floating toolbar abbreviations get an in-settings legend when English is selected). Command names follow the UI language — reload the plugin after switching
-- Show the floating toolbar on desktop / mobile independently
-- Show the OL/HS/RC mode switcher
-- **Interactive component toggles**: fill handle / row & column drag handles / image resize handles / column sort markers can each be turned off (all on by default; when sort markers are off, the drag handles show as usual during selections)
+- Show the floating toolbar on desktop / mobile independently; the **mode switcher** (OL/HS/RC) toggle is also available
+- **Interactive component toggles**: auto fill handle (desktop, with a separate mobile toggle) / RC whole-table scaling handle / image resize handles / column sort markers / middle-drag horizontal scroll / plus-button drag expansion can each be turned off (all on by default). The RC scaling handle sits at the table's bottom-right corner and resizes every row and column at once by dragging; the middle-drag gesture scrolls wide tables horizontally fast; holding the bottom/right plus button and dragging past 0.75 of a cell previews and adds multiple rows/columns at once
+- **Sort moves whole rows**: when on, moving a cell in a sort drags its entire row (row-level moves); off by default, only the selected cells of the column move
+- **Hide toolbar when right sidebar is open**: when on, the floating toolbar is hidden while the right sidebar is open
+- **No wrapper for color & font size**: when on, color and font-size tags never show their source wrappers and can't be edited manually; off reverts to the original tag-editing behavior
+- **Bottom toolbar**: replace the floating toolbar with an Obsidian-style bottom bar (scroll horizontally for more actions)
+- **Size sliders** (RC / new tables): RC minimum column width, RC minimum row height, default new-table column width, and default new-table row height — pixel sliders that apply to all open tables immediately
 - **Table style** (collapsible section): table corner radius; header row background color (theme accent or custom); line-style presets (three-line / no grid / horizontal-only) with a global enable toggle; zebra stripes (theme or custom color, with the color picker shown when custom is selected) — plus per-table commands for header background and zebra stripes
-- Export: keep alignment & colors in Markdown export via nested HTML tags
+- **Experience customization** (collapsible section): one-click chart templates (a Chinese and an English set) + the interactive toggles above
+- Export: keep alignment & colors in Markdown export via nested HTML tags (toggleable)
 - Customizable context menu (see above)
 
 ## How to use

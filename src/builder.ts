@@ -51,7 +51,82 @@ export function escapeHtml(s: string): string {
  * - `==x==` → &lt;mark&gt;
  * - `~~x~~` → &lt;s&gt;
  */
-export function mdInlineToHtml(s: string): string {
+/** 任务12：标签颜色——内容确定性哈希映射到浅色系，同内容同色、不同内容不同色 */
+export function tagColor(content: string): { bg: string; fg: string } {
+        let h = 2166136261;
+        for (let i = 0; i < content.length; i++) {
+                h ^= content.charCodeAt(i);
+                h = Math.imul(h, 16777619);
+        }
+        const palettes = [
+                { bg: '#ffd6d6', fg: '#7a2e2e' },
+                { bg: '#d6e8ff', fg: '#22456e' },
+                { bg: '#d6f5dd', fg: '#256037' },
+                { bg: '#fff0c7', fg: '#6b5318' },
+                { bg: '#ead9ff', fg: '#523273' },
+                { bg: '#d9f2f5', fg: '#20545e' },
+                { bg: '#ffe0d0', fg: '#704020' },
+                { bg: '#e6e6fa', fg: '#42427a' },
+        ];
+        return palettes[Math.abs(h) % palettes.length];
+}
+
+const TAG_PILL_RE = /(^|[\s(])#([^\s<#][^\s<]*)/g;
+
+/** #标签 → 胶囊（lead = 标签前的空白 / 左括号，原样保留） */
+function tagPillReplace(text: string, pill: (content: string) => string): string {
+        return text.replace(TAG_PILL_RE, (_m, lead: string, content: string) => `${lead}${pill(content)}`);
+}
+
+/** 任务12：HTML 导出用的胶囊——样式全内联（导出结果不依赖插件 CSS） */
+function exportTagPill(content: string): string {
+        const c = tagColor(content);
+        return `<span style="display:inline-block;padding:1px 10px;border-radius:999px;line-height:1.35;font-weight:500;white-space:nowrap;background-color:${c.bg};color:${c.fg}">${content}</span>`;
+}
+
+/** 任务12：HTML 导出用——只处理标签外的文本，避免破坏已有属性/标签。输入已是 HTML 安全文本，不再转义。 */
+export function tagPillsForHtml(html: string): string {
+        return html.split(/(<[^>]*>)/).map(part => (part.startsWith('<') ? part : tagPillReplace(part, exportTagPill))).join('');
+}
+
+/** 任务12：编辑态渲染用——把 `#标签`（到空格闭合）转成样式 span */
+function renderTagSpans(s: string): string {
+        // 入参已是 escapeHtml 后的文本（& < > 已转义），此处不再二次转义
+        return tagPillReplace(s, (content) => {
+                const c = tagColor(content);
+                return `<span class="vt-tag-pill" style="background-color:${c.bg};color:${c.fg}">${content}</span>`;
+        });
+}
+
+/** 任务12：导出用的文本级胶囊渲染器（入参 / 出参都是已转义的文本），样式全内联 */
+function renderExportTagSpans(s: string): string {
+        return tagPillReplace(s, exportTagPill);
+}
+
+/** 问题5：HTML 导出的单元格内容。单元格源码是「行内 HTML 标签 + markdown」混排——
+ *  已有的 HTML 标签原样直通，标签之间的文本按行内 markdown 转成真 HTML
+ *  （`**粗**` → <b>、`*斜*` → <i>、`~~删~~` → <s>、`==高亮==` → <mark>、`` `代码` `` → <code>、
+ *  `[文字](链接)` → <a>），`#标签` → 自包含样式的胶囊。此前只转 #标签，markdown 全成了字面文本。
+ *  边界：markdown 标记不能跨 HTML 标签（`**a<b>b</b>**` 不转换）；
+ *  源码里已有的实体（&nbsp; 等）先摘出来，不被 mdInlineToHtml 的转义二次处理。 */
+function cellHtmlForExport(src: string): string {
+        return src.split(/(<[^>]*>)/).map(part => {
+                if (part.startsWith('<')) return part;
+                const ents: string[] = [];
+                const text = part.replace(/&(?:[a-zA-Z][a-zA-Z0-9]*|#\d+|#x[0-9a-fA-F]+);/g, (m) => {
+                        const idx = ents.length;
+                        ents.push(m);
+                        return `\x02${idx}\x03`;
+                });
+                // \x02/\x03 是实体占位的哨兵字节，正文不可能出现，必须原样匹配
+                // eslint-disable-next-line no-control-regex -- 哨兵字节匹配为实体保护机制所必需
+                return mdInlineToHtml(text, renderExportTagSpans).replace(/\x02(\d+)\x03/g, (_m, idx: string) => ents[parseInt(idx, 10)]);
+        }).join('');
+}
+
+/** @param pill `#标签` 的文本级渲染器（入参 / 出参都是已转义的文本，负责把文本里所有 `#标签`
+ *  换成胶囊）。默认走插件 class；HTML 导出传全内联样式的 renderExportTagSpans */
+export function mdInlineToHtml(s: string, pill: (text: string) => string = renderTagSpans): string {
         const protectedSpans: string[] = [];
         const protect = (html: string): string => {
                 const idx = protectedSpans.length;
@@ -93,6 +168,9 @@ export function mdInlineToHtml(s: string): string {
 
         // 8) 转义剩余纯文本
         s = escapeHtml(s);
+
+        // 8.5) 任务12：# 标签块（转义后文本上跑，内容已安全）；问题5：HTML 导出走全内联样式的胶囊
+        s = pill(s);
 
         // 9) 恢复保护的内容
         // \x00/\x01 是 mdInlineToHtml 保护段的哨兵字节，正文不可能出现，必须原样匹配
@@ -352,11 +430,16 @@ function splitRow(line: string): string[] {
 }
 
 /** markdown 表格文本 → vtable 源文本（JSON） */
-export function mdTableToSource(md: string): string {
+export function mdTableToSource(md: string, defaultColWidth?: number, defaultRowHeight?: number): string {
         const lines = md.split('\n').filter(l => l.trim() !== '');
         const rows = lines.filter(l => !isSeparator(l)).map(splitRow);
         const grid: Grid = rows.map(r => r.map(t => cell(mdInlineToHtml(t))));
-        return serialize({ mode: 'OL', rows: grid.length ? grid : blankGrid(1, 1) });
+        const safeGrid = grid.length ? grid : blankGrid(1, 1);
+        const data: VtData = { mode: 'OL', rows: safeGrid };
+        // 问题6：转换来的表也带上默认尺寸，切 RC 时用用户设定而非写死的 120/28
+        if (defaultColWidth && defaultColWidth > 0) data.colWidths = Array.from({ length: colCount(safeGrid) }, () => defaultColWidth);
+        if (defaultRowHeight && defaultRowHeight > 0) data.rowHeights = safeGrid.map(() => defaultRowHeight);
+        return serialize(data);
 }
 
 /* ===== HTML 表格 → vtable 转换 ===== */
@@ -366,18 +449,44 @@ export function mdTableToSource(md: string): string {
  * 按行扫描 <tr>，用「被 rowspan/colspan 占用的格子提前标记为隐藏」的方式重建满矩阵，
  * 单元格内容（可能含标签）原样保留，不做转义或格式转换。
  */
+/** 把导出的标签胶囊 span 还原成 `#文字`（任务2 往返无损）。
+ *  只认 tagPillsForHtml 生成的浅色胶囊（背景色 + 999px 圆角），不碰用户的普通 span。 */
+function restoreTagPills(html: string): string {
+        return html.replace(/<span\b([^>]*)>([^<]*)<\/span>/gi, (m, attrs: string, inner: string) => {
+                const style = /style\s*=\s*"([^"]*)"/i.exec(attrs)?.[1] ?? '';
+                const pillClass = /class\s*=\s*"[^"]*\bvt-tag-pill\b/i.test(attrs);
+                if (!(pillClass || /border-radius\s*:\s*999px/i.test(style)) || !/background-color\s*:/i.test(style)) return m;
+                return `#${inner}`;
+        });
+}
+
+/** HTML 表格文本 → vtable 源文本（JSON），往返保留已固化的样式。 */
 export function htmlTableToSource(html: string): string {
         const doc = new DOMParser().parseFromString(html, 'text/html');
         const table = doc.querySelector('table');
         if (!table) return blankSource(1, 1);
+
+        // 导出时固化的表格级样式：<table style> + <colgroup> + <tr style> 一并回收
+        const tableStyle = table.getAttribute('style') ?? '';
+        const radiusM = /\bborder-radius\s*:\s*([\d.]+)px/i.exec(tableStyle);
+        const fixed = /\btable-layout\s*:\s*fixed/i.test(tableStyle);
+        const colWidths = fixed
+                ? Array.from(table.querySelectorAll('colgroup col')).map(col => parseInt(col.getAttribute('style') ?? '', 10) || 0)
+                : [];
+        // radius 属全局设置，单表无法回写；读一次以防 unused，转换结果不携带
+        void radiusM;
+        const style: VtData = { mode: fixed && colWidths.length ? 'RC' : 'OL', rows: [] };
 
         const rowEls = Array.from(table.querySelectorAll('tr'));
         if (rowEls.length === 0) return blankSource(1, 1);
 
         const rows = rowEls.length;
         const grid: (Cell | undefined)[][] = Array.from({ length: rows }, () => []);
+        const rowHeights: number[] = [];
 
         rowEls.forEach((rowEl, r) => {
+                const rhM = /\bheight\s*:\s*([\d.]+)px/i.exec(rowEl.getAttribute('style') ?? '');
+                rowHeights[r] = rhM ? Math.round(parseFloat(rhM[1])) : 0;
                 const cellEls = Array.from(rowEl.querySelectorAll('td, th'));
                 let c = 0;
                 for (const cellEl of cellEls) {
@@ -385,7 +494,26 @@ export function htmlTableToSource(html: string): string {
 
                         const rs = parseInt(cellEl.getAttribute('rowspan') ?? '1', 10) || 1;
                         const cs = parseInt(cellEl.getAttribute('colspan') ?? '1', 10) || 1;
-                        grid[r][c] = { t: cellEl.innerHTML, rs, cs };
+                        const cellStyle = cellEl.getAttribute('style') ?? '';
+                        const cd: Cell = { t: restoreTagPills(cellEl.innerHTML), rs, cs };
+                        const bgM = /(?:^|;)\s*background(?:-color)?\s*:\s*([^;]+)/i.exec(cellStyle);
+                        if (bgM && !/var\(--vt-export-border/i.test(bgM[1])) cd.bg = bgM[1].trim();
+                        const alignM = /(?:^|;)\s*text-align\s*:\s*(left|center|right)/i.exec(cellStyle);
+                        if (alignM) cd.a = alignM[1] === 'center' ? 'c' : alignM[1] === 'right' ? 'r' : 'l';
+                        const valignM = /(?:^|;)\s*vertical-align\s*:\s*(top|middle|bottom)/i.exec(cellStyle);
+                        if (valignM) cd.va = valignM[1] === 'middle' ? 'm' : valignM[1] === 'bottom' ? 'b' : 't';
+                        // 斜分格：导出为两个绝对定位 div + SVG；把两个区的文字还原成 dg/t
+                        const diagDivs = Array.from(cellEl.querySelectorAll(':scope > div'))
+                                .filter(d => /\bposition\s*:\s*absolute/.test(d.getAttribute('style') ?? ''));
+                        if (diagDivs.length >= 2 && cellEl.querySelector('svg')) {
+                                const topRight = diagDivs.find(d => /\btop\s*:\s*0/.test(d.getAttribute('style') ?? ''));
+                                const bottomLeft = diagDivs.find(d => /\bbottom\s*:\s*0/.test(d.getAttribute('style') ?? ''));
+                                if (topRight && bottomLeft) {
+                                        cd.dg = restoreTagPills(topRight.innerHTML);
+                                        cd.t = restoreTagPills(bottomLeft.innerHTML);
+                                }
+                        }
+                        grid[r][c] = cd;
 
                         for (let dr = 0; dr < rs; dr++) {
                                 for (let dc = 0; dc < cs; dc++) {
@@ -409,31 +537,130 @@ export function htmlTableToSource(html: string): string {
                 for (let c = 0; c < cols; c++) out.push(row[c] ?? cell());
                 return out;
         });
-        return serialize({ mode: 'OL', rows: full });
+        style.rows = full;
+        if (style.mode === 'RC') {
+                style.colWidths = Array.from({ length: cols }, (_, c) => colWidths[c] || 120);
+                style.rowHeights = rowHeights.map(h => h || 28);
+        }
+        return serialize(style);
 }
 
 /* ===== vtable → HTML 表格转换 ===== */
 
-/** grid → HTML 表格文本。合并单元格用 rowspan/colspan 原样保留，内容不做改动。 */
-export function gridToHtmlTable(grid: Grid): string {
+/** HTML 导出选项：把当前表格实际生效的全部样式固化到导出的 HTML 里 */
+export interface HtmlExportStyle {
+        mode?: VtMode;
+        colWidths?: number[];
+        rowHeights?: number[];
+        /** 表格外框圆角（px） */
+        radius?: number;
+        /** 表头底色（已解析为最终 CSS 颜色，null = 无） */
+        headerBg?: string | null;
+        /** 表头底色上的文字色 */
+        headerFg?: string;
+        /** 线风格：三线 / 无格线 / 全横线 */
+        lineStyle?: 'three' | 'noline' | 'hline' | null;
+        /** 隔行变色色（null = 无） */
+        zebraBg?: string | null;
+}
+
+/** grid → HTML 表格文本。合并、对齐、底色、垂直对齐、RC 尺寸、线风格、表头/隔行色、
+ *  斜分格对角线全部以行内样式固化，导出结果自包含。 */
+export function gridToHtmlTable(grid: Grid, style: HtmlExportStyle = {}): string {
         const cols = colCount(grid);
         if (grid.length === 0 || cols === 0) return '<table>\n</table>';
 
-        const lines: string[] = ['<table>'];
-        for (const row of grid) {
-                const tds = row.filter(visible).map(c => {
+        const border = '1px solid #bbb';
+        const rowsTotal = grid.length;
+        // 问题2：border-collapse:collapse 与 border-radius 同挂 <table> 时，collapse 模型下
+        // 表格自身边框画在边框盒外缘，overflow:hidden 把它整条裁掉（导出后"边框不显示"的根因）。
+        // 圆角模式改为外层 div 承担 外框+圆角+裁切（与插件自身 .vt-table-wrap 同结构），
+        // 表格保持 collapse 保证内部格线仍是 1px；贴外缘的格省略该侧边框，避免与外框叠成 2px。
+        const radius = style.radius && style.radius > 0 ? Math.round(style.radius) : 0;
+        const tableStyles: string[] = ['border-collapse:collapse'];
+        if (radius <= 0) tableStyles.push(`border:${border}`);
+        if (style.mode === 'RC' && style.colWidths?.length) tableStyles.push('table-layout:fixed');
+        const tableAttr = ` style="${escapeHtml(tableStyles.join('; '))}"`;
+
+        const lines: string[] = [];
+        if (radius > 0) {
+                // data-vt-export：本插件导出的外框标记——回导（HTML→vtable）时据此把
+                // 外层 div 一并纳入替换范围，不残留孤立的 <div>/<\/div> 行
+                lines.push(`<div data-vt-export="1" style="${escapeHtml(`width:fit-content;max-width:100%;border:${border};border-radius:${radius}px;overflow:auto`)}">`);
+        }
+        lines.push(`<table${tableAttr}>`);
+        if (style.mode === 'RC' && style.colWidths?.length) {
+                lines.push('<colgroup>' + Array.from({ length: cols }, (_, c) => {
+                        const w = style.colWidths?.[c];
+                        return `<col style="width:${w && w > 0 ? w : 120}px">`;
+                }).join('') + '</colgroup>');
+        }
+        for (let r = 0; r < grid.length; r++) {
+                const row = grid[r];
+                const rowH = style.mode === 'RC' ? style.rowHeights?.[r] : undefined;
+                const rowAttr = rowH && rowH > 0 ? ` style="height:${rowH}px"` : '';
+                const tds: string[] = [];
+                let c0 = 0; // 逻辑列游标：隐藏占位格也占一列
+                for (const c of row) {
+                        const colStart = c0;
+                        c0 += 1;
+                        if (!visible(c)) continue;
+                        const colEnd = colStart + Math.max(1, c.cs);
                         let attrs = (c.rs > 1 ? ` rowspan="${c.rs}"` : '') + (c.cs > 1 ? ` colspan="${c.cs}"` : '');
-                        // 对齐/底色随 HTML 导出保留
                         const styles: string[] = [];
                         if (c.a) styles.push(`text-align: ${c.a === 'c' ? 'center' : c.a === 'r' ? 'right' : 'left'}`);
                         if (c.va) styles.push(`vertical-align: ${c.va === 'm' ? 'middle' : c.va === 'b' ? 'bottom' : 'top'}`);
                         if (c.bg) styles.push(`background: ${c.bg}`);
+                        // 表头底色（第一行；与渲染一致：有跨行时不应用）
+                        if (r === 0 && style.headerBg && !(grid[0] ?? []).some(x => visible(x) && x.rs > 1)) {
+                                styles.push(`background: ${style.headerBg}`);
+                                if (style.headerFg) styles.push(`color: ${style.headerFg}`);
+                        }
+                        // 隔行变色（单格底色优先）
+                        if (r > 0 && r % 2 === 0 && style.zebraBg && !c.bg) styles.push(`background: ${style.zebraBg}`);
+                        // 线风格：单元格边框（编辑态原样=有格线；风格化时按预设）
+                        const ls = style.lineStyle;
+                        if (ls !== 'noline' && ls !== 'three' && ls !== 'hline') {
+                                // 圆角模式：贴外缘的格省略该侧边框（外框由 wrap div 画，避免叠成 2px）
+                                if (radius > 0) {
+                                        const top = r === 0;
+                                        const bottom = r + Math.max(1, c.rs) >= rowsTotal;
+                                        const left = colStart === 0;
+                                        const right = colEnd >= cols;
+                                        styles.push(
+                                                `border-top:${top ? '0' : border}`,
+                                                `border-right:${right ? '0' : border}`,
+                                                `border-bottom:${bottom ? '0' : border}`,
+                                                `border-left:${left ? '0' : border}`,
+                                        );
+                                } else {
+                                        styles.push(`border:${border}`);
+                                }
+                        } else if (ls === 'hline') {
+                                styles.push('border-left:0;border-right:0');
+                                if (!(radius > 0 && r === 0)) styles.push(`border-top:${border}`);
+                        } else if (ls === 'three') styles.push('border:0');
+                        const isDiag = c.dg !== undefined;
+                        if (isDiag) styles.push('position:relative', 'vertical-align:top');
                         if (styles.length) attrs += ` style="${escapeHtml(styles.join('; '))}"`;
-                        return `<td${attrs}>${c.t}</td>`;
-                }).join('');
-                lines.push(`<tr>${tds}</tr>`);
+                        if (isDiag) {
+                                // 斜分格：两个贴角区 + 内联 SVG 对角线（样式全部行内，不依赖插件 CSS）
+                                const a = cellHtmlForExport(c.dg ?? '');
+                                const b = cellHtmlForExport(c.t);
+                                const svg = '<svg aria-hidden="true" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none">'
+                                        + `<line x1="0" y1="0" x2="100%" y2="100%" style="stroke:#bbb;stroke-width:1"/></svg>`;
+                                const za = `<div style="position:absolute;top:0;right:0;padding:0.1em 1em 0 0;text-align:right;white-space:nowrap">${a}</div>`;
+                                const zb = `<div style="position:absolute;bottom:0;left:0;padding:0 0 0.1em 0.4em;text-align:left;white-space:nowrap">${b}</div>`;
+                                const probe = `<div style="visibility:hidden;white-space:nowrap"><span style="display:block">${a}</span><span style="display:block">${b}</span></div>`;
+                                tds.push(`<td${attrs}>${svg}${za}${zb}${probe}</td>`);
+                                continue;
+                        }
+                        tds.push(`<td${attrs}>${cellHtmlForExport(c.t)}</td>`);
+                }
+                lines.push(`<tr${rowAttr}>${tds.join('')}</tr>`);
         }
         lines.push('</table>');
+        if (radius > 0) lines.push('</div>');
         return lines.join('\n');
 }
 
@@ -628,6 +855,18 @@ export function deleteCols(grid: Grid, cols: number[]) {
         for (const c of desc) {
                 if (c >= 0 && c < colCount(grid)) deleteCol(grid, c);
         }
+}
+
+/** 结构操作后同步 RC 行高数组：新行取默认高度（问题6）。只在数组已存在时插入，OL/HS 表不动。 */
+export function noteInsertedRows(data: VtData, at: number, count: number, defaultHeight: number) {
+        if (!data.rowHeights?.length) return;
+        for (let i = 0; i < count; i++) data.rowHeights.splice(at, 0, defaultHeight);
+}
+
+/** 结构操作后同步 RC 列宽数组：新列取默认宽度（问题6）。 */
+export function noteInsertedCols(data: VtData, at: number, count: number, defaultWidth: number) {
+        if (!data.colWidths?.length) return;
+        for (let i = 0; i < count; i++) data.colWidths.splice(at, 0, defaultWidth);
 }
 
 /** 在第 r 行上方插入 count 个空行（r 可为 0） */

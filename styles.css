@@ -706,6 +706,9 @@ table.vt td.vt-diag {
 /* ===== 悬浮格式化工具栏（毛玻璃质感） ===== */
 
 .vt-bar {
+        /* 问题8：body 直挂的浮层不能被 Obsidian 顶条盖住，也不能压到顶条之上——
+           与 .vt-drag-grip 同级（实证最低可行层级：0/负会被工作区背景盖死） */
+        z-index: 1;
         display: flex;
         flex-direction: column;
         align-items: center;
@@ -1226,9 +1229,9 @@ table.vt td.vt-diag {
 /* 壳不命中（透明方盒）；命中区=子三角 hit 层（clip-path 裁形，比可见三角大一圈），斜边外穿透到格子 */
 .vt-fill-handle {
         position: fixed;
-        /* 层级夹缝：Obsidian Menu(--layer-menu 65) 之下（右键菜单不被三角压住）、
-           modal/popover(50/30) 之上（表格在弹层容器里时柄仍可见）——跟随主题变量自动适配 */
-        z-index: calc(var(--layer-menu, 65) - 5);
+        /* 问题8：原 60 紧跟 Obsidian 顶条层级，表格滚到顶时柄会浮在顶条之上；
+           降到与 .vt-drag-grip 同级的实证最低可行层级，顶条/工作区先于它绘制 */
+        z-index: 1;
         cursor: crosshair;
         touch-action: none;
         pointer-events: none;
@@ -1239,7 +1242,9 @@ table.vt td.vt-diag {
         position: fixed;
         left: 0;
         top: 0;
-        z-index: 1049;
+        /* 问题8：与 .vt-fill-handle 同级（1）——任何正层级 body 浮层都会压过静态工作区外壳，
+           配合 fill.ts 的 .cm-scroller 几何钳制，才不会再盖到 Obsidian 标签栏/顶栏上 */
+        z-index: 1;
         pointer-events: none;
 }
 
@@ -1262,7 +1267,7 @@ table.vt td.vt-diag {
 /* 递增/递减选择框：仿浮窗（毛玻璃小卡 + back-out 弹性跳出） */
 .vt-fill-menu {
         position: fixed;
-        z-index: 1051;
+        z-index: 1; /* 问题8：同 .vt-fill-handle，不能压在 Obsidian 顶条之上 */
         display: none;
         flex-direction: row;
         gap: 2px;
@@ -1466,4 +1471,160 @@ table.vt td.vt-diag {
         display: block;
         margin: 0 auto;
         max-width: 100%;
+}
+
+/* ===== 任务2：中键拖动横向平移 ===== */
+.vt-table-wrap.vt-mid-panning {
+        cursor: grabbing;
+        user-select: none;
+}
+
+/* ===== 任务5：加号拖拽扩展淡色预览（行预览层固定定位，松手即消） ===== */
+.vt-expand-preview {
+        position: fixed;
+        z-index: 1; /* 问题8：同其它 body 直挂覆盖层，不能压在 Obsidian 顶条之上 */
+        pointer-events: none;
+        opacity: 0.42;
+        border: 1px dashed var(--table-border-color, #bbb);
+        background: transparent;
+        overflow: hidden;
+}
+
+.vt-expand-preview.vt-expand-row {
+        display: flex;
+        flex-direction: column;
+}
+
+.vt-expand-preview-line {
+        display: flex;
+        flex: none;
+        border-bottom: 1px dashed var(--table-border-color, #bbb);
+}
+
+.vt-expand-preview-cell {
+        flex: 1;
+        border-right: 1px dashed var(--table-border-color, #bbb);
+        border-left: 1px dashed var(--table-border-color, #bbb);
+}
+
+/* ===== 任务6：右侧菜单打开时隐藏浮窗 ===== */
+body.vt-right-sidebar-open .vt-bar,
+body.vt-right-sidebar-open .vt-bottom-bar {
+        display: none !important;
+}
+
+/* ===== 任务8：底部工具栏（官方风格；外缘同浮窗，内部单行可横滑） ===== */
+.vt-bottom-bar {
+        position: fixed;
+        z-index: 1; /* 问题8：同 .vt-bar，压不住 Obsidian 顶条 */
+        display: none;
+        flex-direction: row;
+        justify-content: center;
+        gap: 2px;
+        padding: 4px 6px;
+        border-radius: 8px;
+        background: var(--background-primary, #fff);
+        border: 1px solid var(--background-modifier-border, rgba(0, 0, 0, 0.1));
+        box-shadow: 0 2px 10px rgba(0, 0, 0, 0.18);
+        overflow-x: auto;
+        overflow-y: hidden;
+        scrollbar-width: thin;
+        transform-origin: center bottom;
+        transition: transform 0.18s ease-out, opacity 0.18s ease-out;
+}
+
+.theme-dark .vt-bottom-bar {
+        background: var(--background-primary, #2b2b2b);
+        border-color: var(--background-modifier-border, rgba(255, 255, 255, 0.08));
+}
+
+.vt-bottom-bar::-webkit-scrollbar { height: 4px; }
+.vt-bottom-bar::-webkit-scrollbar-thumb {
+        background: var(--background-modifier-border-hover, rgba(128, 128, 128, 0.4));
+        border-radius: 2px;
+}
+
+.vt-bottom-btn {
+        flex: 0 0 auto;
+        min-width: 30px;
+        height: 28px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+}
+
+/* ===== 任务10：C/A 半透明圆角弹出条（进入动效仿浮窗） ===== */
+.vt-c-strip,
+.vt-a-strip {
+        position: fixed;
+        z-index: 1; /* 问题8：同其它 body 直挂覆盖层，不能压在 Obsidian 顶条之上 */
+        display: flex;
+        flex-direction: row;
+        align-items: center;
+        gap: 6px;
+        padding: 5px 8px;
+        border-radius: 8px;
+        background: rgba(255, 255, 255, 0.86);
+        -webkit-backdrop-filter: blur(14px) saturate(160%);
+        backdrop-filter: blur(14px) saturate(160%);
+        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22), 0 0 0 1px rgba(0, 0, 0, 0.06);
+        opacity: 0;
+        transform: scale(0.8) translateY(6px);
+        transition: opacity 0.18s ease-out, transform 0.22s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.theme-dark .vt-c-strip,
+.theme-dark .vt-a-strip {
+        background: rgba(50, 50, 56, 0.9);
+        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+
+.vt-c-strip.vt-strip-in,
+.vt-a-strip.vt-strip-in {
+        opacity: 1;
+        transform: scale(1) translateY(0);
+}
+
+.vt-c-swatch {
+        width: 15px;
+        height: 15px;
+        border-radius: 50%;
+        cursor: pointer;
+        border: 1px solid rgba(0, 0, 0, 0.16);
+}
+
+.vt-c-input {
+        width: 64px;
+        font-size: 11px;
+        padding: 1px 3px;
+}
+
+.vt-c-dot {
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        background: var(--text-muted, #888);
+        cursor: pointer;
+}
+
+.vt-a-strip { min-width: 150px; }
+.vt-a-slider { flex: 1; }
+.vt-a-label { font-size: 11px; color: var(--text-muted, #888); min-width: 28px; text-align: right; }
+
+/* ===== 任务12：# 标签块（大圆角胶囊，两侧被圆角吞并） ===== */
+.vt-tag-pill {
+        display: inline-block;
+        padding: 1px 10px;
+        border-radius: 999px;
+        line-height: 1.35;
+        font-weight: 500;
+        white-space: nowrap;
+        border: none;
+}
+
+/* ===== 任务7：移动端填充柄放大（触摸命中区，视觉三角不变） ===== */
+.is-mobile .vt-fill-handle .vt-fill-tri-hit,
+.is-tablet .vt-fill-handle .vt-fill-tri-hit {
+        transform: scale(1.8);
+        transform-origin: bottom right;
 }

@@ -12,7 +12,7 @@ import {
         mergeRight, mergeDown, splitCell,
         mergeRange, deleteRows, deleteCols,
         insertRowsAbove, insertRowsBelow, insertColsLeft, insertColsRight,
-        toggleWrapTag, toggleTodoMark,
+        noteInsertedRows, noteInsertedCols, toggleWrapTag, toggleTodoMark,
         mdInlineToHtml, stripRcHandles, colCount, escapeHtml,
 } from './builder';
 import { parseMarkdownTable } from './paste-grid';
@@ -38,10 +38,14 @@ import {
         projectSource,
         caretSourceOffset,
         placeCaretAtSourceOffset,
+        setRangeAtSourceOffsets,
+        replayKeys,
+        detachedKeySink,
         resyncCellFromSource,
         selectionSourceRange,
         arrowIntoSegTail,
         isWysiwyg,
+        isComposingCell,
         type WysiwygCtx,
 } from './wysiwyg';
 import {
@@ -105,9 +109,29 @@ export interface TableController {
         /** 命令「隔行变色样式」：切换单表隔行变色（颜色取设置里最后一次配置的色；
          *  从未配置 → 主题色）。返回切换后是否开启 */
         toggleZebra: () => boolean;
+        /** 命令「平均分布列宽 / 行高」（仅 RC 模式）：返回是否实际生效 */
+        distributeCols: () => boolean;
+        distributeRows: () => boolean;
 }
 
 let activeController: TableController | null = null;
+
+/** bug1：所有仍挂在文档中的表格控制器都登记 flushCommit——切阅读模式时
+ *  焦点可能已被 CM 挪走（activeController 清空），只靠"当前控制器"会漏掉正在编辑的表。
+ *  flushAllTableControllers 无条件把各表未落盘的编辑写回，保证切换/布局变化不丢字。 */
+const liveControllers = new Set<TableController>();
+export function flushAllTableControllers() {
+        for (const ctrl of liveControllers) ctrl.flushCommit();
+}
+
+/** bug14：跨表焦点守卫——每张渲染表登记自己的"退出编辑态"回调；任一张表进入编辑态时，
+ *  先把其它表的模式条/浮窗收掉。不依赖 blur 的 relatedTarget 时序（劫持形态不可靠）。 */
+const editingRegistry = new Set<{ owner: object; deactivate: () => void }>();
+function deactivateOtherTables(owner: object) {
+        for (const entry of editingRegistry) {
+                if (entry.owner !== owner) entry.deactivate();
+        }
+}
 
 /** 外观刷新注册表：设置变更（圆角/表头底色）时对所有在文档中的表格即时生效 */
 const appearanceRegistry = new Map<HTMLElement, () => void>();
@@ -170,7 +194,7 @@ function parseColorToRgb(color: string): { r: number; g: number; b: number } | n
  *   社区主题常定义 --interactive-accent；
  *   默认主题用 --accent-color（自定义主色）/ --accent-h|s|l（HSL 分量）。
  */
-function resolveThemeAccent(el: HTMLElement): string | null {
+export function resolveThemeAccent(el: HTMLElement): string | null {
         const vars = ['--interactive-accent', '--accent-color'];
         for (const host of [document.body, el]) {
                 const cs = getComputedStyle(host);
@@ -238,13 +262,16 @@ export function zebraTintOf(settings: VtSettings, el: HTMLElement): { bg: string
         return { bg, fg: '' };
 }
 
-/** 提交后恢复聚焦的单元格（re-render 时使用） */
-let pendingFocusRestore: {
-        r: number;
-        c: number;
-        caretAtEnd: boolean;
-        /** 恢复时把光标放到此字符偏移处（bug2：插入行列后光标留在原位置）；null = 走 caretAtEnd 逻辑 */
-        textOffset?: number | null;
+        /** 提交后恢复聚焦的单元格（re-render 时使用） */
+        let pendingFocusRestore: {
+                r: number;
+                c: number;
+                caretAtEnd: boolean;
+                /** 恢复时把光标放到此字符偏移处（bug2：插入行列后光标留在原位置）；null = 走 caretAtEnd 逻辑 */
+                textOffset?: number | null;
+                /** 恢复的是一段文字选区 [textOffset, textOffsetEnd)（问题2/3：浮窗给选中的文字上了格式之后，
+                 *  选区跨重渲染原样留着，用户可以接着对同一段叠加 / 切换格式）；null / 缺省 = 折叠光标 */
+                textOffsetEnd?: number | null;
         /** 创建表格的自动聚焦：有效期（防重复消费与过期重挂） */
         expires?: number;
         /** 创建表格的自动聚焦：目标代码块源文本（多表文档里只有匹配的块可消费此请求） */
@@ -268,14 +295,94 @@ let pendingSelectionRestore: {
         expires: number;
 } | null = null;
 
-/** 每次 renderBlock 递增：代码块 widget 的 el 每轮都换新，用它做"本次渲染"的身份 */
+/** 每次渲染块递增：代码块 widget 的 el 每轮都换新，用它做"本次渲染"的身份 */
 let renderSeq = 0;
 /** 源码比较归一（末尾换行/CRLF 不算差异） */
 const normSourceForRestore = (s: string): string => s.replace(/\r\n/g, '\n').trimEnd();
 
+/** 同一宿主 el 上的表格实例登记（问题：快速输入 `**123**` 卡顿、丢星号）。每个 renderBlock 实例
+ *  往自己的 el 上登记一份，下一轮处理器在同一个 el 上跑时据此做两件事：
+ *
+ *  ① clean（"自渲染干净"）：本实例刚写回的源码——此刻 DOM 已与之一致——连同写回时刻。
+ *     宿主因这次写回重跑 postProcessor 时（源码一致、实例仍在、1s 内）直接沿用本实例、不重建。
+ *     根因：整表重建会摘掉正在编辑的 td，焦点落到 body、要到下一帧才放回——落进这扇空窗的按键被
+ *     直接吞掉（第一个 * 之后一停顿就触发一次写回，下一个 * 正好敲在空窗里），而且每次重建
+ *     都是一次可见的卡顿。表格 DOM 本来就是最新的，重建纯属重复劳动。
+ *     refresh：不重建的补偿——公式格只在整表渲染时求值，就地重算。
+ *  ② takeOver（未落盘编辑的接管）：写回之后、宿主重渲染之前又敲了字（旧 DOM 还在、字进了旧实例的
+ *     内存 grid 但还没轮到落盘），宿主这时带着旧源码来重渲染——不接管的话新表按旧源码建、随后的
+ *     字敲在缺了前面几个字的表上，旧实例 blur 时的补交再被覆盖 → 丢字。接管 = 以旧实例的最新内容
+ *     为准建表并代它落盘。 */
+interface HostInstance {
+        clean: { source: string; at: number } | null;
+        live: () => boolean;
+        refresh: () => void;
+        /** 最近一次接管并代为落盘的源码（接管里的提交若让宿主同步重入处理器，重入的那一轮据此
+         *  把自己登记成 clean——它建的表就是这份源码） */
+        readonly handedOver: string | null;
+        /** 宿主带着 incoming 源码重渲染：本实例有比它更新的未落盘编辑 → 落盘并返回最新源码；否则 null */
+        takeOver: (incoming: string) => string | null;
+}
+const hostInstances = new WeakMap<HTMLElement, HostInstance>();
+const CLEAN_SKIP_MS = 1000;
+const sameSource = (a: string, b: string): boolean => a === b || normSourceForRestore(a) === normSourceForRestore(b);
+
+/** 焦点恢复空窗的按键截留（兜底）：宿主换了新容器等情况下重建不可避免，从旧 td 被摘除到新 td
+ *  获得焦点之间 document.activeElement 是 body，这期间的 keydown 会被直接吞掉。
+ *  窗口内把可编辑按键先截下来，焦点放回后补发（wysiwyg.replayKeys）。指针一点到别处即作废。 */
+let focusRestoreArmed = false;
+let focusRestoreArmTimer: number | null = null;
+const pendingKeys: string[] = [];
+const disarmFocusRestore = () => {
+        focusRestoreArmed = false;
+        pendingKeys.length = 0;
+        if (focusRestoreArmTimer !== null) {
+                window.clearTimeout(focusRestoreArmTimer);
+                focusRestoreArmTimer = null;
+        }
+};
+const armFocusRestore = () => {
+        focusRestoreArmed = true;
+        if (focusRestoreArmTimer !== null) window.clearTimeout(focusRestoreArmTimer);
+        focusRestoreArmTimer = window.setTimeout(disarmFocusRestore, 1500); // 迟迟不恢复：放弃，别截留无关按键
+};
+let focusNetInstalled = false;
+/** 截留判定（document 级网与游离 td 的 sink 共用）：可编辑键才截，输入法合成中不截 */
+const netCapture = (e: KeyboardEvent): boolean => {
+        if (!focusRestoreArmed || e.isComposing) return false;
+        const k = e.key;
+        const printable = k.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey;
+        if (!printable && k !== 'Backspace' && k !== 'Delete' && k !== 'Enter') return false;
+        if (pendingKeys.length < 32) pendingKeys.push(k);
+        return true;
+};
+const installFocusNet = () => {
+        if (focusNetInstalled) return;
+        focusNetInstalled = true;
+        document.addEventListener('keydown', (e) => {
+                if (document.activeElement !== document.body) return; // 焦点在别处：不是空窗
+                if (netCapture(e)) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                }
+        }, true);
+        // 焦点还挂在已被摘除的旧 td 上（内核延迟归还 body）：keydown 只到得了 td 自己，从那里接进来
+        detachedKeySink.push = netCapture;
+        document.addEventListener('pointerdown', () => {
+                if (focusRestoreArmed) disarmFocusRestore();
+        }, true);
+};
+/** 焦点已放回格子：把空窗里截留的按键补发进去（见 installFocusNet） */
+const flushPendingKeys = (td: HTMLElement) => {
+        if (!focusRestoreArmed && !pendingKeys.length) return;
+        const keys = pendingKeys.splice(0, pendingKeys.length);
+        disarmFocusRestore();
+        if (keys.length) replayKeys(td, keys);
+};
+
 /** 被动重渲染焦点回退登记（2026-10-30 场景8）：td focus 时登记；被 CM/内核挪走焦点后
  *  重渲染（reviveRC 记不到）时回退恢复。真离表（blur 正常收尾/表外 pointerdown）清除/拦截 */
-let lastTableFocus: { host: HTMLElement; r: number; c: number; at: number } | null = null;
+let lastTableFocus: { host: HTMLElement; r: number; c: number; at: number; off: number | null; end: number | null } | null = null;
 /** 最近一次点表外时刻（onOutsidePointer 登记）：表外点击若引发光标离开代码块的 widget 重建，
  *  回退登记不得把焦点抢回来 */
 let lastOutsidePointerAt = 0;
@@ -284,6 +391,8 @@ let lastOutsidePointerAt = 0;
  *  无落点/body，或落在本表之外的编辑器内部（cm-content/cm-editor 等）。
  *  本表内元素、浮窗/菜单/弹窗/侧栏按钮等真实目的地都返回 false（走正常收尾） */
 function isStealLikeFocus(dest: HTMLElement | null, tableHost: HTMLElement): boolean {
+        // 浮窗 C/A 弹出条存续期间，焦点进色号输入框/字号滑条是工具条交互，不是离表
+        if (document.body.dataset.vtPopupOpen === '1' && dest?.closest?.('.vt-c-strip, .vt-a-strip')) return false;
         if (!dest || dest === document.body) return true;
         if (tableHost.contains(dest)) return false;
         return !!dest.closest?.('.cm-editor');
@@ -436,6 +545,46 @@ export function renderBlock(
         obsidianCommand: (cmdId: string) => { name: string; run: () => void } | null,
         onConvertToChart: (elHost: HTMLElement) => void,
 ) {
+        installFocusNet();
+        // 本轮是否按"接管代为落盘的源码"建表（建好后登记 clean：宿主为那次落盘再跑处理器时沿用不重建）
+        let builtFromHandover = false;
+        // 必须排在一切之前——此刻旧 DOM（连同正在编辑的 td）还原封不动地在 el 里
+        {
+                const inst = hostInstances.get(el);
+                // ① 自己刚写回的内容引起的重渲染：源码一致、实例仍在 → 沿用，不重建
+                if (inst?.clean && Date.now() - inst.clean.at < CLEAN_SKIP_MS && el.isConnected && inst.live()
+                        && sameSource(inst.clean.source, source)) {
+                        pendingFocusRestore = null; // 没有重建，焦点从未离开
+                        disarmFocusRestore();
+                        inst.refresh();
+                        return;
+                }
+                // ② 旧实例还有更新的未落盘编辑 → 以它为准建表（否则那几个字会被旧源码吞掉）
+                if (inst) {
+                        const newest = inst.takeOver(source);
+                        // 接管里的提交若让宿主同步重入了处理器：那一轮已按最新源码建好，本轮作废
+                        if (hostInstances.get(el) !== inst) return;
+                        if (newest != null) { source = newest; builtFromHandover = true; }
+                        else if (inst.handedOver != null && sameSource(inst.handedOver, source)) builtFromHandover = true;
+                }
+        }
+        /** 有编辑写进了内存 grid 但还没落盘（blur 时容器只是被隐藏而非摘除的场景）。
+         *  任何一次提交写的都是整张 grid → 提交即清（见 takeOver：true = 内存里有文件上没有的内容） */
+        let pendingDirty = false;
+        /** 问题1：最近一次已写回文件的源码——逐字落盘据此去重（内容未变不重渲染） */
+        let lastCommittedSource = source;
+        // 带焦点恢复请求的提交（逐字落盘 / 行列操作 / 结构按钮…）都会在重建期间出现焦点空窗
+        //（旧 td 被摘、新 td 尚未聚焦）→ 统一在提交出口武装按键截留兜底（见 installFocusNet）
+        {
+                const rawCommit = onCommit;
+                onCommit = (out: string) => {
+                        // 先清后交：宿主的处理器可能在 replaceRange 里同步重入，重入时本实例须已是干净状态
+                        pendingDirty = false;
+                        lastCommittedSource = out;
+                        if (pendingFocusRestore) armFocusRestore();
+                        rawCommit(out);
+                };
+        }
         // 本轮构建开始时刻：创建请求消费校验用它区分"请求前已存在的表格"与"请求后新构建的表格"
         const renderStart = Date.now();
         // 本次渲染的身份（排序流程跨重渲染续接用；el 每轮都是新的，不能当身份）
@@ -445,16 +594,27 @@ export function renderBlock(
         // "点两次单元格浮窗消失"。此处记录焦点格坐标，渲染完成后放回同格（浮窗/编辑态随
         // focus 事件自然恢复）。仅认同一宿主 el 内的焦点——切视图/预览时宿主整体替换
         //（新 el 不含旧焦点），自然跳过；程序性恢复（pendingFocusRestore）在渲染尾部优先消费。
-        let reviveRC: { r: number; c: number } | null = null;
+        // 光标位置一并记下：只放回同格的话光标会跳到格首（打字中途的被动重渲染 = 下一字敲到格首）
+        let reviveRC: { r: number; c: number; off: number | null; end: number | null } | null = null;
         {
                 const ae0 = document.activeElement;
                 if (ae0 instanceof HTMLElement && el.contains(ae0)) {
-                        const td0 = ae0.closest('td');
+                        const td0 = ae0.closest('td') as HTMLElement | null;
                         if (td0) {
                                 // tdCoords 定义在本函数更后方（TDZ），此处内联同逻辑解析 dataset 坐标
-                                const r0 = parseInt((td0 as HTMLElement).dataset.vtR ?? '-1', 10);
-                                const c0 = parseInt((td0 as HTMLElement).dataset.vtC ?? '-1', 10);
-                                if (r0 >= 0 && c0 >= 0) reviveRC = { r: r0, c: c0 };
+                                const r0 = parseInt(td0.dataset.vtR ?? '-1', 10);
+                                const c0 = parseInt(td0.dataset.vtC ?? '-1', 10);
+                                if (r0 >= 0 && c0 >= 0) {
+                                        reviveRC = { r: r0, c: c0, off: null, end: null };
+                                        if (isWysiwyg(td0)) {
+                                                const sr0 = selectionSourceRange(td0);
+                                                if (sr0) reviveRC = { r: r0, c: c0, off: sr0.a, end: sr0.b };
+                                                else {
+                                                        const off0 = caretTextOffsetInTd(td0);
+                                                        if (off0 != null) reviveRC = { r: r0, c: c0, off: off0, end: null };
+                                                }
+                                        }
+                                }
                         }
                 }
         }
@@ -544,6 +704,32 @@ export function renderBlock(
         hsTrack.createDiv({ cls: 'vt-hs-thumb' });
         setupHsScrollBar(wrap, hsBar);
 
+        // 任务2：中键按住/按下拖动横向平移宽表（auxclick 抑制自动滚动，pointer 事件统一鼠标）
+        if (settings.enableMiddleDragScroll) {
+                let midPan: { x: number; left: number } | null = null;
+                wrap.addEventListener('pointerdown', (e) => {
+                        if (e.button !== 1) return;
+                        e.preventDefault();
+                        midPan = { x: e.clientX, left: wrap.scrollLeft };
+                        wrap.addClass('vt-mid-panning');
+                        try { wrap.setPointerCapture(e.pointerId); } catch { /* 忽略无效指针 */ }
+                });
+                wrap.addEventListener('pointermove', (e) => {
+                        if (!midPan) return;
+                        e.preventDefault();
+                        wrap.scrollLeft = midPan.left - (e.clientX - midPan.x);
+                });
+                const endMidPan = (e: PointerEvent) => {
+                        if (!midPan) return;
+                        midPan = null;
+                        wrap.removeClass('vt-mid-panning');
+                        try { wrap.releasePointerCapture(e.pointerId); } catch { /* 忽略 */ }
+                };
+                wrap.addEventListener('pointerup', endMidPan);
+                wrap.addEventListener('pointercancel', endMidPan);
+                wrap.addEventListener('auxclick', (e) => { if (e.button === 1) e.preventDefault(); });
+        }
+
         const cellMap: HTMLTableCellElement[][] = [];
         let focusedR = 0;
         let focusedC = 0;
@@ -551,16 +737,67 @@ export function renderBlock(
         // 最近一次 flush 时光标所在的格与字符偏移（bug2：结构操作后光标留在原位置）
         let lastCaretRC: { r: number; c: number } | null = null;
         let lastCaretOffset: number | null = null;
+        /** 最近一次 flush 时选区非折叠：记其终点（与 lastCaretOffset 组成 [a, b)）。
+         *  问题2/3：浮窗给选中的文字上了格式之后，选区要跨重渲染原样留着 */
+        let lastCaretEnd: number | null = null;
+
+        /** 问题6：焦点落在本表浮窗的弹出条上（颜色输入框 / 字号滑条拿走了焦点）时，返回浮窗当前
+         *  引用的格（须在本表内）。这是在用工具，不是离表——投影 / 落盘 / 光标登记都继续认这一格。 */
+        const toolbarAnchorCell = (): HTMLElement | null => {
+                if (document.body.dataset.vtPopupOpen !== '1') return null;
+                const ae = document.activeElement;
+                if (!(ae instanceof HTMLElement) || !ae.closest('.vt-c-strip, .vt-a-strip')) return null;
+                const tc = toolbar.cellEl;
+                return tc && tc.matches('td') && table.contains(tc) ? tc : null;
+        };
+
+        /** 当前格的光标 / 选区：非折叠文字选区 → {off: 起点, end: 终点}；折叠 → {off, end: null} */
+        const captureCaret = (active: HTMLElement): { off: number; end: number | null } | null => {
+                if (isWysiwyg(active)) {
+                        const sr = selectionSourceRange(active);
+                        if (sr) return { off: sr.a, end: sr.b };
+                        const off = caretSourceOffset(active);
+                        if (off != null) return { off, end: null };
+                } else {
+                        const off = caretTextOffsetInTd(active);
+                        if (off != null) return { off, end: null };
+                }
+                // 问题6：焦点在浮窗弹出条的颜色输入框里时，文档选区落在输入框内、格内的读不到
+                // → 用工具栏保存的快照（浮窗每应用一次格式都会把它更新成处理后的选区）
+                if (toolbarAnchorCell() === active) {
+                        const ss = toolbar.getSavedSel();
+                        if (ss) return { off: ss.a, end: ss.b > ss.a ? ss.b : null };
+                }
+                return null;
+        };
+
+        /** 模块级焦点登记同步带上最新光标 / 选区偏移（函数尾部被动重渲染的回退链据此恢复光标位置，
+         *  原来只放回同格 → 光标跳格首）。只认同一个 el 上同一格的登记 */
+        const syncTableFocusCaret = (rr: number, cc: number) => {
+                const f = lastTableFocus;
+                if (f && f.host === el && f.r === rr && f.c === cc) {
+                        f.off = lastCaretOffset;
+                        f.end = lastCaretEnd;
+                }
+        };
 
         const flushActiveCell = () => {
-                const active = document.activeElement as HTMLElement | null;
-                if (!active?.matches('td') || !table.contains(active)) return;
+                let active = document.activeElement as HTMLElement | null;
+                if (!active?.matches('td') || !table.contains(active)) {
+                        // 问题6：焦点在浮窗弹出条上 → 仍投影浮窗引用的那一格
+                        active = toolbarAnchorCell();
+                        // 显示态的格（非编辑态）不能投影：innerHTML 是渲染结果，不是源码
+                        if (!active || !isWysiwyg(active)) return;
+                }
                 const rr = parseInt(active.dataset.vtR ?? '-1', 10);
                 const cc = parseInt(active.dataset.vtC ?? '-1', 10);
                 if (rr < 0 || cc < 0) return;
                 // 先捕获光标偏移（此时 DOM 选区尚未被破坏）
                 lastCaretRC = { r: rr, c: cc };
-                lastCaretOffset = isWysiwyg(active) ? caretSourceOffset(active) : caretTextOffsetInTd(active);
+                const cap = captureCaret(active);
+                lastCaretOffset = cap?.off ?? null;
+                lastCaretEnd = cap?.end ?? null;
+                syncTableFocusCaret(rr, cc);
                 const html = normalizeCellHtml(stripRcHandles(isWysiwyg(active) ? projectSource(active) : active.innerHTML));
                 // grid 域净化：\n 归一 <br>、锚点段零宽字符过滤（与 serialize 同规则，内存态即干净态）
                 grid[rr][cc].t = normalizeCellNewlines(html);
@@ -574,13 +811,28 @@ export function renderBlock(
                 onOpenLink(link);
         };
 
-        /** 有编辑写进了内存 grid 但还没落盘（blur 时容器只是被隐藏而非摘除的场景） */
-        let pendingDirty = false;
-        /** 布局变化钩子（切阅读视图/分栏调整等）：提交未落盘的编辑 */
+        /** 布局变化钩子（切阅读视图/分栏调整等）：提交未落盘的编辑。
+         *  bug 修复：切阅读模式可能先把 widget 摘除再派布局事件——不能再拿 isConnected 当门，
+         *  blur 已把编辑投影进 grid/pendingDirty，这里必须无条件落盘，否则内容只存在即将
+         *  销毁的实例内存里（用户表现为"切阅读模式后刚才打的字没了"）。 */
         const flushCommit = () => {
-                if (!table.isConnected) return;
-                flushActiveCell(); // 焦点仍在本表（容器隐藏但元素可聚焦）→ 先同步内容
-                flushDiagZone();   // 斜分格 zone 编辑中（activeElement 非 td，flushActiveCell 不覆盖）
+                // 问题1：还挂着待落盘的逐字输入 → 立刻写，不等停顿节流窗口
+                flushInputCommit();
+                if (table.isConnected) {
+                        projectActiveCellNow(); // 兜底：焦点仍在本表时再投影一次
+                        flushActiveCell(); // 焦点仍在本表（容器隐藏但元素可聚焦）→ 先同步内容
+                        flushDiagZone();   // 斜分格 zone 编辑中（activeElement 非 td，flushActiveCell 不覆盖）
+                } else if (document.activeElement instanceof HTMLElement && document.activeElement.matches('td')) {
+                        // 容器已被摘除但 td 仍是 activeElement（切阅读模式的中间态）：
+                        // flushActiveCell 的 table.contains 检查会挡住，这里按 data-vt-r/c 直接投影
+                        const active = document.activeElement;
+                        const rr = parseInt(active.dataset.vtR ?? '-1', 10);
+                        const cc = parseInt(active.dataset.vtC ?? '-1', 10);
+                        if (rr >= 0 && cc >= 0 && grid[rr]?.[cc]) {
+                                const html = normalizeCellNewlines(normalizeCellHtml(stripRcHandles(isWysiwyg(active) ? projectSource(active) : active.innerHTML)));
+                                if (grid[rr][cc].t !== html) { grid[rr][cc].t = html; pendingDirty = true; }
+                        }
+                }
                 if (pendingDirty) {
                         pendingDirty = false;
                         commit();
@@ -608,14 +860,96 @@ export function renderBlock(
         const commit = (keepFocus = false, caretAtEnd = false) => {
                 if (keepFocus) {
                         const sameCell = lastCaretRC?.r === focusedR && lastCaretRC?.c === focusedC && lastCaretOffset != null;
-                        pendingFocusRestore = { r: focusedR, c: focusedC, caretAtEnd, textOffset: sameCell ? lastCaretOffset : null };
+                        pendingFocusRestore = {
+                                r: focusedR, c: focusedC, caretAtEnd,
+                                textOffset: sameCell ? lastCaretOffset : null,
+                                textOffsetEnd: sameCell ? lastCaretEnd : null,
+                        };
                 }
-                onCommit(serialize(data));
+                const out = serialize(data);
+                lastCommittedSource = out; // 单一落盘漏斗：逐字提交据此去重
+                onCommit(out);
+        };
+
+        /** 问题1：把当前编辑格的 DOM 投影进 grid（便宜、不触发重渲染）。
+         *  每个输入字符都做一次 —— 这样即使宿主随后立刻摘除 widget（切阅读模式），
+         *  内容也已在内存 grid 里，不再依赖"layout-change 时还能读到 td DOM"。
+         *  上一版丢字的真正原因：layout-change 时 td 已被摘除，flushActiveCell 读不到 DOM。 */
+        const projectActiveCellNow = () => {
+                let active = document.activeElement as HTMLElement | null;
+                if (!active?.matches('td') || !table.contains(active)) {
+                        // 问题6：焦点在浮窗弹出条上（字号滑条拖动中）→ 仍投影浮窗引用的那一格
+                        active = toolbarAnchorCell();
+                        // 显示态的格不能投影（innerHTML 是渲染结果不是源码）
+                        if (!active || !isWysiwyg(active)) return;
+                }
+                const rr = parseInt(active.dataset.vtR ?? '-1', 10);
+                const cc = parseInt(active.dataset.vtC ?? '-1', 10);
+                if (rr < 0 || cc < 0 || !grid[rr]?.[cc]) return;
+                // 同步登记光标（commit(true) 的 pendingFocusRestore 依赖它重放光标）
+                lastCaretRC = { r: rr, c: cc };
+                const cap = captureCaret(active);
+                lastCaretOffset = cap?.off ?? null;
+                lastCaretEnd = cap?.end ?? null;
+                syncTableFocusCaret(rr, cc);
+                const html = normalizeCellNewlines(normalizeCellHtml(stripRcHandles(isWysiwyg(active) ? projectSource(active) : active.innerHTML)));
+                if (grid[rr][cc].t !== html) {
+                        grid[rr][cc].t = html;
+                        pendingDirty = true;
+                }
+        };
+
+        /** 问题1：把最新内容写回文件（重：会触发宿主重建本代码块）。
+         *  只在输入停顿 INPUT_COMMIT_IDLE_MS 或连打满 INPUT_COMMIT_MAX_WAIT_MS 时执行，避免逐键整块重渲染。
+         *  两个阈值都不宜小（2026-12-05 用户报"逐字快速输入 **123** 特别卡、丢星号"）：每落一次盘
+         *  宿主就可能把整张表重建一次（换了新容器时躲不掉），打字中途每落一次就是一次可见卡顿——
+         *  原来的 120ms / 600ms 让平均手速下每三五个字就重建一次，连打满 600ms 还会在手正快的
+         *  时候强制重建。每个字符照旧即时进内存 grid，失焦 / 切视图 / 布局变化仍是立即落盘。 */
+        const INPUT_COMMIT_IDLE_MS = 300;
+        const INPUT_COMMIT_MAX_WAIT_MS = 1000;
+        let inputCommitTimer: number | null = null;
+        let inputCommitFirstAt = 0;
+        const flushInputCommit = () => {
+                if (inputCommitTimer != null) {
+                        window.clearTimeout(inputCommitTimer);
+                        inputCommitTimer = null;
+                }
+                inputCommitFirstAt = 0;
+                if (!table.isConnected) return;
+                // IME 拼字中：commit 的整块重渲染会摧毁拼字会话（光标乱跳/文本错乱）——
+                // 本次跳过；compositionend 后的 rebuild 会再排一次
+                const ae = document.activeElement;
+                if (ae instanceof HTMLElement && ae.matches('td') && isComposingCell(ae)) return;
+                projectActiveCellNow();
+                const next = serialize(data);
+                if (next === lastCommittedSource) {
+                        pendingDirty = false;
+                        return; // 内容未变（纯光标移动）不重渲染
+                }
+                pendingDirty = false;
+                // 先登记"写回后 DOM 已是最新"（见 cleanInstances）：宿主因这次写回重跑处理器时
+                // 同一 el 上直接沿用本实例、不重建——不摘焦点、不卡顿。
+                // 万一宿主换了新容器仍要重建：commit(true) 的恢复请求 + 提交出口武装的按键截留兜底
+                markClean(next);
+                commit(true); // commit 内部会更新 lastCommittedSource
+        };
+        const queueInputCommit = () => {
+                projectActiveCellNow(); // 每字符：先进内存 grid（不重渲染）
+                const now = Date.now();
+                if (inputCommitFirstAt === 0) inputCommitFirstAt = now;
+                if (now - inputCommitFirstAt >= INPUT_COMMIT_MAX_WAIT_MS) { flushInputCommit(); return; } // 连打最长等待
+                if (inputCommitTimer != null) window.clearTimeout(inputCommitTimer);
+                inputCommitTimer = window.setTimeout(() => {
+                        inputCommitTimer = null;
+                        flushInputCommit();
+                }, INPUT_COMMIT_IDLE_MS);
         };
 
         /** 结构操作后设置聚焦恢复目标：坐标平移 (dr,dc)；resetCaret 时光标落格首（内容已变的格） */
         const applyFocusRestore = (dr: number, dc: number, resetCaret: boolean) => {
-                if (!table.contains(document.activeElement)) {
+                // 问题6：焦点在本表浮窗的弹出条上（字号滑条 / 颜色输入框）不算离表——
+                // 提交后的重渲染要把焦点放回格子，而不是让表格就此失焦
+                if (!table.contains(document.activeElement) && !toolbarAnchorCell()) {
                         pendingFocusRestore = null;
                         return;
                 }
@@ -628,6 +962,7 @@ export function renderBlock(
                         c: focusedC + dc,
                         caretAtEnd: false,
                         textOffset: sameCell ? lastCaretOffset : null,
+                        textOffsetEnd: sameCell ? lastCaretEnd : null,
                 };
         };
 
@@ -668,7 +1003,7 @@ export function renderBlock(
                         // 未离焦就拖把手：正在编辑格的内容还在 DOM 没回 grid，不 flush 会被 serialize 回滚成旧值（内容"消失"）
                         flushActiveCell();
                         onCommit(serialize(data));
-                }, settings.enableRcScale);
+                }, settings.enableRcScale, settings.rcMinColWidth, settings.rcMinRowHeight);
                 // 行列自由拖动把手（编辑态全模式；把手悬浮挂 body，不依赖 rc-overlay）
                 bindRowColDrag(table, data, wrap, editing, {
                         getFocused: () => ({ r: focusedR, c: focusedC }),
@@ -701,7 +1036,9 @@ export function renderBlock(
                 sel.addRange(range);
         };
 
-        const focusCell = (r: number, c: number, caretAtEnd = false, textOffset: number | null = null): boolean => {
+        const focusCell = (
+                r: number, c: number, caretAtEnd = false, textOffset: number | null = null, textOffsetEnd: number | null = null,
+        ): boolean => {
                 if (r < 0 || r >= grid.length || c < 0 || c >= (grid[0]?.length ?? 0)) return false;
                 if (!visible(grid[r][c])) return false;
                 const td = cellMap[r]?.[c];
@@ -712,10 +1049,21 @@ export function renderBlock(
                 // 斜分格：td.focus() 的 focus 事件里已路由到区子元素（zone），此处不再放 td 选区
                 if (isDiag(grid[r][c])) return true;
                 const place = () => {
-                        if (textOffset != null) placeCaretAtTextOffset(td, textOffset);
+                        // 问题2/3：恢复的是一段文字选区（上格式前的选区）→ 原样放回，可接着叠加 / 切换格式
+                        if (textOffset != null && textOffsetEnd != null && textOffsetEnd > textOffset && isWysiwyg(td)) {
+                                setRangeAtSourceOffsets(td, textOffset, textOffsetEnd);
+                        } else if (textOffset != null) placeCaretAtTextOffset(td, textOffset);
                         else placeCaret(td, caretAtEnd);
                 };
                 place();
+                // 回退链用：登记里带上刚放好的光标位置（被动重渲染只恢复到格首的问题由此消除）
+                {
+                        const f = lastTableFocus;
+                        if (f && f.host === el && f.r === r && f.c === c) {
+                                f.off = textOffset ?? null;
+                                f.end = textOffsetEnd ?? null;
+                        }
+                }
                 // iPadOS：focus 切换异步生效，focus() 返回时文档 selection 还没切到 td，
                 // 同步 placeCaret 的选区会被焦点完成时的 selection 复位覆盖 → caret 不绘制
                 //（症状：能打字但光标不显现，敲一个字后才出现；桌面/Android 无此行为）。
@@ -774,6 +1122,8 @@ export function renderBlock(
         const showEditingUi = () => {
                 if (!table.closest('.cm-editor')) return;
                 const wasEditing = editing;
+                // bug14：本表即将显示模式条 → 先收掉其它表的编辑 UI（跨表焦点不残留）
+                deactivateOtherTables(el);
                 editing = true;
                 el.addClass('vt-editing');
                 // 表格样式（三线表/无格线/全横线/隔行）：编辑态不应用、保持原状
@@ -801,6 +1151,30 @@ export function renderBlock(
                 applyTableStyle();
                 if (activeController?.moveCell === controller.moveCell) activeController = null;
         };
+
+        // bug14：登记本表的退出编辑态回调（供其它表聚焦时调用；不依赖 blur 时序）
+        const registryEntry = {
+                owner: el as object,
+                deactivate: () => {
+                        if (!editing) return;
+                        hideEditingUi();
+                        // 浮窗已不归本表（重渲染后的新实例刚接手 / 已挂到别的表上）就不动它——
+                        // 连同它开着的弹出条（字号滑条会话）一起留给接手的那一方。
+                        // 正常的跨表切焦点不受影响：那时浮窗还引用着本表的格，照旧收掉
+                        const tc = toolbar.cellEl;
+                        if (!tc || table.contains(tc)) toolbar.hide();
+                },
+        };
+        editingRegistry.add(registryEntry);
+        // 表被移除时清理注册，防泄漏
+        const registryObserver = new ResizeObserver(() => {
+                if (!el.isConnected) {
+                        editingRegistry.delete(registryEntry);
+                        liveControllers.delete(controller);
+                        registryObserver.disconnect();
+                }
+        });
+        registryObserver.observe(el);
 
         /** ===== iPad 编辑态横滑"划过头无回弹"钳制 =====
          *  用户实锤：编辑模式下一次性横滑到右侧最底，没有边缘限制、视图也不回弹，停在
@@ -904,14 +1278,79 @@ export function renderBlock(
                 syncFillHandle();
                 sortBar.sync();          // 排序符号层跟随选区（空选区 = 流程静默结束）
                 refreshRowColDrag();    // 把手显隐重估（选框存在 → 让位给排序符号）
+                // 问题1：选框出现 / 回灌 ⇒ 浮窗在场（ensureSelectionBar 定义在后方，此处只会事件期调用）
+                if (selRects.length) ensureSelectionBar();
         };
 
         const clearSelection = () => {
+                const had = selRects.length > 0;
                 selRects = [];
                 selGesture = null;
                 // 用户/其它操作清选区 = 排序流程被放弃：作废跨重渲染回灌请求
                 pendingSelectionRestore = null;
                 renderSel();
+                // 问题1：选框是本表唯一的"在场凭证"时（表内已无焦点），选框一收编辑态与浮窗也要收
+                if (had && editing && !table.contains(document.activeElement)) {
+                        toolbar.hide();
+                        hideEditingUi();
+                }
+        };
+
+        /** 问题1：选框在场时提交——重渲染前登记回灌请求，新 DOM 上选框原样回来。
+         *  （focusout 对命令面板 / 弹窗 / 侧栏不放选框，blur 路径又不再收浮窗，见 td blur 处注释） */
+        const commitKeepingSelection = () => {
+                if (selRects.length && !pendingSelectionRestore) {
+                        const now = Date.now();
+                        pendingSelectionRestore = {
+                                rects: selRects.slice(),
+                                source: serialize(data),
+                                path: sourcePath,
+                                at: now,
+                                expires: now + 60_000,
+                        };
+                }
+                commit();
+        };
+
+        /** 问题6：浮窗弹出条（颜色 / 字号）关闭后的收尾。焦点进弹出条时 td blur 被豁免
+         *  （编辑态保持、内容已投影）；弹出条关闭后：
+         *  · 焦点已回到表内 → 什么都不做（focus 处理器已接管一切）；
+         *  · 焦点仍不在表内 → 按离表处理：落盘、回显示态、收编辑态与浮窗。
+         *  弹出条还开着就每 150ms 再看一次。 */
+        let popupSettleTimer: number | null = null;
+        const schedulePopupSettle = (td: HTMLTableCellElement, r: number, c: number) => {
+                if (popupSettleTimer !== null) window.clearTimeout(popupSettleTimer);
+                const tick = () => {
+                        popupSettleTimer = null;
+                        if (!table.isConnected) return;
+                        if (document.body.dataset.vtPopupOpen === '1') {
+                                popupSettleTimer = window.setTimeout(tick, 150);
+                                return;
+                        }
+                        if (table.contains(document.activeElement)) return; // 焦点已回表内
+                        // 真离表：清模块级焦点登记，防随后的重渲染把焦点抢回表格
+                        if (lastTableFocus?.host === el) lastTableFocus = null;
+                        if (pendingDirty) {
+                                pendingDirty = false;
+                                const out = serialize(data);
+                                if (out !== lastCommittedSource) {
+                                        lastCommittedSource = out;
+                                        onCommit(out);
+                                }
+                        }
+                        if (!table.isConnected || table.contains(document.activeElement)) return;
+                        const cell = grid[r]?.[c];
+                        if (cell && isWysiwyg(td)) {
+                                exitWysiwyg(td);
+                                populateCell(td, cell.t, grid, sourcePath, resolveImage, onTodoToggle(r, c), handleOpenLink);
+                                td.dataset.vtView = 'view';
+                                scheduleMathRender(td);
+                        }
+                        if (toolbar.cellEl === td) toolbar.hide();
+                        hideEditingUi();
+                        updateEdgeBars();
+                };
+                popupSettleTimer = window.setTimeout(tick, 150);
         };
 
         /* ===== 列内排序符号层（2026-11-07）：选框存在 → 把手让位，列上方小符号 =====
@@ -965,8 +1404,9 @@ export function renderBlock(
                 },
         });
 
-        // 自动填充（桌面端专属；移动端不创建；设置关闭时不创建，已显示的在下方 sync 点即时隐藏）
-        let fillHandle: FillHandle | null = (!settings.enableFillHandle || Platform.isMobile || Platform.isTablet)
+        // 自动填充：桌面端由 enableFillHandle 控制；移动端需要 enableFillHandle + enableMobileFillHandle 双开
+        const mobileFillOff = (Platform.isMobile || Platform.isTablet) && !settings.enableMobileFillHandle;
+        let fillHandle: FillHandle | null = (!settings.enableFillHandle || mobileFillOff)
                 ? null
                 : new FillHandle({
                         cellTd: (r, c) => cellMap[r]?.[c] ?? null,
@@ -1025,7 +1465,7 @@ export function renderBlock(
                 const t = e.target as Element | null;
                 pardonRibbon = !!(t && !el.contains(t) && t.closest?.('.workspace-ribbon')); // 侧栏按钮列赦免（选区保住，后续命令可用）
                 if (!t || el.contains(t)
-                        || t.closest?.('.vt-bar, .vt-drag-grip, .vt-ghost, .vt-sort-pill, .menu, .modal, .modal-container, .suggestion-container, .workspace-ribbon, .prompt')) return;
+                        || t.closest?.('.vt-bar, .vt-bottom-bar, .vt-c-strip, .vt-a-strip, .vt-drag-grip, .vt-ghost, .vt-sort-pill, .menu, .modal, .modal-container, .suggestion-container, .workspace-ribbon, .prompt')) return;
                 // 登记表外点击时刻（配套模块级 revive 回退链）：表外点击引发的 widget 重建不得抢回焦点
                 lastOutsidePointerAt = Date.now();
                 clearSelection();
@@ -1106,8 +1546,8 @@ export function renderBlock(
                 if (extend) {
                         const needR = r0 + rows.length - grid.length;
                         const needC = c0 + maxCols - colCount(grid);
-                        if (needR > 0) insertRowsBelow(grid, grid.length - 1, needR);
-                        if (needC > 0) insertColsRight(grid, colCount(grid) - 1, needC);
+                        if (needR > 0) { insertRowsBelow(grid, grid.length - 1, needR); noteInsertedRows(data, grid.length - needR, needR, settings.defaultRowHeight); }
+                        if (needC > 0) { insertColsRight(grid, colCount(grid) - 1, needC); noteInsertedCols(data, colCount(grid) - needC, needC, settings.defaultColWidth); }
                 }
                 for (let dr = 0; dr < rows.length; dr++) {
                         for (let dc = 0; dc < rows[dr].length; dc++) {
@@ -1211,7 +1651,7 @@ export function renderBlock(
                 // 例外（2026-11-13 TA：侧边栏赦免）：null 且最近指针落点在侧栏（点击 ribbon 按钮
                 // 的 div 不获焦 → blur 拿不到去向）→ 保选区；真点表外由 onOutsidePointer 兜底清理
                 if (related && (el.contains(related)
-                        || related.closest('.vt-bar, .vt-drag-grip, .vt-ghost, .vt-sort-pill, .menu, .modal, .modal-container, .suggestion-container, .workspace-ribbon, .prompt'))) return;
+                        || related.closest('.vt-bar, .vt-bottom-bar, .vt-c-strip, .vt-a-strip, .vt-drag-grip, .vt-ghost, .vt-sort-pill, .menu, .modal, .modal-container, .suggestion-container, .workspace-ribbon, .prompt'))) return;
                 if (!related && pardonRibbon) {
                         pardonRibbon = false; // 消费即焚：仅本次点击引发的 null blur 赦免
                         return;
@@ -1644,6 +2084,44 @@ export function renderBlock(
                         commit();
                         return true;
                 },
+                distributeCols() {
+                        if (data.mode !== 'RC') return false;
+                        const cols = grid[0]?.length ?? 0;
+                        if (cols < 1) return false;
+                        flushActiveCell();
+                        if (!data.colWidths) data.colWidths = [];
+                        // 按当前实际宽度（或设置的下限）求平均，保持总宽度不变
+                        const firstRow = tbody.querySelector('tr');
+                        const widths: number[] = [];
+                        for (let c = 0; c < cols; c++) {
+                                const td = Array.from(firstRow?.querySelectorAll<HTMLTableCellElement>('td') ?? [])
+                                        .find(x => parseInt(x.dataset.vtC ?? '-1', 10) === c);
+                                widths.push(data.colWidths[c] ?? td?.offsetWidth ?? settings.defaultColWidth);
+                        }
+                        const avg = Math.max(settings.rcMinColWidth, Math.round(widths.reduce((a, b) => a + b, 0) / cols));
+                        for (let c = 0; c < cols; c++) data.colWidths[c] = avg;
+                        pendingFocusRestore = { r: focusedR, c: focusedC, caretAtEnd: false };
+                        rerenderMode();
+                        onCommit(serialize(data));
+                        return true;
+                },
+                distributeRows() {
+                        if (data.mode !== 'RC') return false;
+                        const rows = grid.length;
+                        if (rows < 1) return false;
+                        flushActiveCell();
+                        if (!data.rowHeights) data.rowHeights = [];
+                        // 自然行高取自 DOM（先全量锁定防止浏览器分摊），平均后保持总高不变
+                        const trs = Array.from(tbody.querySelectorAll<HTMLTableRowElement>('tr'));
+                        const heights: number[] = [];
+                        for (let r = 0; r < rows; r++) heights.push(data.rowHeights[r] ?? trs[r]?.offsetHeight ?? settings.defaultRowHeight);
+                        const avg = Math.max(settings.rcMinRowHeight, Math.round(heights.reduce((a, b) => a + b, 0) / rows));
+                        for (let r = 0; r < rows; r++) data.rowHeights[r] = avg;
+                        pendingFocusRestore = { r: focusedR, c: focusedC, caretAtEnd: false };
+                        rerenderMode();
+                        onCommit(serialize(data));
+                        return true;
+                },
                 toggleZebra() {
                         const on = effZebra(data, settings);
                         data.zebra = !on;
@@ -1652,6 +2130,7 @@ export function renderBlock(
                         return !on;
                 },
         };
+        liveControllers.add(controller);
 
         /* ===== 边缘快捷加行/加列（改版 3：body 级浮层） =====
          *  焦点驱动：光标所在格在最后一行 → 底部加行条；在最后一列 → 右侧加列条。
@@ -1663,13 +2142,27 @@ export function renderBlock(
         const edgeUid = `u${Math.random().toString(36).slice(2, 10)}`;
         el.dataset.vtEdgeUid = edgeUid;
         const addRowBar = document.body.createDiv({ cls: 'vt-edge-bar vt-edge-row', text: '+' });
+        // 问题4：右侧加列条恢复（用户修正：取消的是"按住拖多列"，最简单的一次点击必须保留）
         const addColBar = document.body.createDiv({ cls: 'vt-edge-bar vt-edge-col', text: '+' });
         addRowBar.dataset.vtUid = edgeUid;
         addColBar.dataset.vtUid = edgeUid;
+        let draggingExpand = false;
 
         const hideEdgeBars = () => {
                 addRowBar.classList.remove('vt-edge-on');
                 addColBar.classList.remove('vt-edge-on');
+        };
+
+        /** 问题8：编辑区可视矩形（.cm-scroller）。条是 body 直挂 fixed：任何 body 级定位元素
+         *  都绘制在静态工作区外壳之上，只降 z-index 不够——必须按几何把条钳进编辑区矩形，
+         *  表格滚到顶/滑出视口时条才不会压到 Obsidian 的标签栏与顶栏。 */
+        const editorRect = () => {
+                const sc = el.closest<HTMLElement>('.cm-scroller');
+                if (sc) {
+                        const r = sc.getBoundingClientRect();
+                        return { top: r.top, bottom: r.bottom, left: r.left, right: r.right };
+                }
+                return { top: 0, bottom: window.innerHeight, left: 0, right: window.innerWidth };
         };
 
         const placeEdgeBars = () => {
@@ -1677,19 +2170,25 @@ export function renderBlock(
                 const wr = wrap.getBoundingClientRect();
                 const tr = table.getBoundingClientRect();
                 const vh = window.innerHeight;
+                const doc = editorRect();
                 // 底条：按钮与表格间距=5px（用户定值，电脑/移动端一致）；
                 // HS/RC 托条显示时下移让开（托条高+间隙），平时精确 5px；
-                // 视口下方空间不足（软键盘顶起等）时吸视口底，保证可点
+                // 视口下方空间不足（软键盘顶起等）时吸视口底，保证可点；
+                // 问题8：同时吸编辑区底，不越出 .cm-scroller
                 const hsH = hsBar.offsetHeight > 0 ? hsBar.offsetHeight + 6 : 0;
-                addRowBar.style.left = `${Math.round(wr.left)}px`;
-                addRowBar.style.top = `${Math.round(Math.min(wr.bottom + 5 + hsH, vh - 18))}px`;
-                addRowBar.style.width = `${Math.round(wr.width)}px`;
+                // 问题8：左右边缘也钳进编辑区——表格横向滚出可视区时条不得画到侧栏/标签栏上
+                const rowLeft = Math.max(doc.left + 2, Math.min(wr.left, doc.right - 20));
+                addRowBar.style.left = `${Math.round(rowLeft)}px`;
+                addRowBar.style.top = `${Math.round(Math.max(doc.top + 2, Math.min(wr.bottom + 5 + hsH, vh - 18, doc.bottom - 18)))}px`;
+                addRowBar.style.width = `${Math.round(Math.max(18, Math.min(wr.width, doc.right - rowLeft - 2)))}px`;
                 // 右条：贴 min(内容右缘, wrap 可视右缘)——普通窄表/滚到最右时贴内容右缘；
-                // 末列超宽且未滚到时钉在 wrap 可视右缘（贴着可见边缘"等待"），不随不可见内容浮空
+                // 末列超宽且未滚到时钉在 wrap 可视右缘（贴着可见边缘"等待"），不随不可见内容浮空；
+                // 问题8：高度/顶边钳进编辑区矩形
                 const wrapRightVis = wr.left + wrap.clientWidth;
-                addColBar.style.top = `${Math.round(wr.top)}px`;
-                addColBar.style.left = `${Math.round(Math.min(tr.right + 2, wrapRightVis + 2))}px`;
-                addColBar.style.height = `${Math.round(wr.height)}px`;
+                const colTop = Math.max(doc.top + 2, wr.top);
+                addColBar.style.top = `${Math.round(colTop)}px`;
+                addColBar.style.left = `${Math.round(Math.max(doc.left + 2, Math.min(tr.right + 2, wrapRightVis + 2, doc.right - 18)))}px`;
+                addColBar.style.height = `${Math.round(Math.max(18, Math.min(wr.height - (colTop - wr.top), doc.bottom - colTop - 2)))}px`;
         };
 
         // rAF 轮询：显隐每帧按焦点实况校准（加固 2026-10-18：事件快照在移动端异步聚焦/
@@ -1718,7 +2217,16 @@ export function renderBlock(
 
         /** 焦点变化后刷新两条的显隐与位置（无表内焦点 = 全隐藏） */
         const updateEdgeBars = () => {
+                // 问题4：拖拽预览期间加号不隐藏（用户令：隐藏后反而触发不了拖拽状态）；
+                // 只有「无表内焦点 / 整表滚出编辑区」才隐藏
                 if (!table.contains(document.activeElement)) {
+                        hideEdgeBars();
+                        return;
+                }
+                const doc = editorRect();
+                const wr0 = wrap.getBoundingClientRect();
+                // 问题8：整张表已滚出编辑区（上/下）→ 两条都不画，绝不压到标签栏/顶栏
+                if (wr0.bottom < doc.top || wr0.top > doc.bottom) {
                         hideEdgeBars();
                         return;
                 }
@@ -1732,29 +2240,179 @@ export function renderBlock(
         const addRowAtEnd = () => {
                 flushActiveCell();
                 insertRowsBelow(grid, grid.length - 1, 1);
+                // 问题6：RC 行高数组同步新行默认高度
+                noteInsertedRows(data, grid.length - 1, 1, settings.defaultRowHeight);
                 applyFocusRestore(0, 0, false);
                 onCommit(serialize(data));
         };
         const addColAtEnd = () => {
                 flushActiveCell();
                 insertColsRight(grid, (grid[0]?.length ?? 1) - 1, 1);
+                // 问题6：RC 列宽数组同步新列默认宽度
+                noteInsertedCols(data, colCount(grid) - 1, 1, settings.defaultColWidth);
                 applyFocusRestore(0, 0, false);
                 onCommit(serialize(data));
+        };
+
+        /* ===== 浮窗回调接线（focus 处理器 / 选框锚点 / 创建后聚焦 三处同一套） ===== */
+        /** 浮窗提交：先消费单格结构操作的聚焦修正，再写回 */
+        const toolbarCommit = (s: string) => {
+                const shift = toolbar.consumeFocusShift();
+                applyFocusRestore(shift?.dr ?? 0, shift?.dc ?? 0, shift?.resetCaret ?? false);
+                onCommit(s);
+        };
+        /** 滑动会话的数据通道（浮窗弹出条用，见 bar.ts applyFontSize）：值进了 grid → 标脏并走逐字输入
+         *  同一条节流落盘（停顿 300ms 落盘；一直滑不停，满 1000ms 也落一次）；"立刻落盘"= 同一条通道
+         *  不等节流。先标脏：实例已脱离文档时 flushInputCommit 会直接放弃，留给布局变化钩子兜底落盘 */
+        const toolbarQueueInput = () => { pendingDirty = true; queueInputCommit(); };
+        const toolbarFlushInput = () => { pendingDirty = true; flushInputCommit(); };
+        /** 弹出条因点击工具条自身而关闭后，焦点交还它引用的格子（按钮按下时保存的选区原样放回） */
+        const toolbarRefocus = (r: number, c: number, sel: { a: number; b: number } | null) => {
+                focusCell(r, c, false, sel ? sel.a : null, sel ? sel.b : null);
+        };
+        /** 浮窗文本类操作后按新 grid 源码重投聚焦格（防离焦投影回写旧值覆盖——不保存的根因）。
+         *  sel（问题2/3）：处理后要保留的文字选区——重投后直接登记为待恢复的光标 / 选区，
+         *  不依赖文档选区是否读得回来（焦点在弹出条输入框里时读不到） */
+        const toolbarSyncCell = (rr: number, cc: number, sel?: { a: number; b: number } | null) => {
+                const td2 = cellMap[rr]?.[cc];
+                const cd2 = grid[rr]?.[cc];
+                if (!td2 || !cd2 || isDiag(cd2)) return;
+                if (isWysiwyg(td2)) resyncCellFromSource(td2, cd2.t);
+                else {
+                        // 显示态的格（焦点在弹出条上、表格刚重渲染过）：按新源码重投成显示态——
+                        // 滑动会话中每一刻的字号照样看得见
+                        populateCell(td2, cd2.t, grid, sourcePath, resolveImage, onTodoToggle(rr, cc), handleOpenLink);
+                        td2.dataset.vtView = 'view';
+                        scheduleMathRender(td2);
+                }
+                if (!sel) return;
+                lastCaretRC = { r: rr, c: cc };
+                lastCaretOffset = sel.a;
+                lastCaretEnd = sel.b;
+                syncTableFocusCaret(rr, cc);
+        };
+        /** 浮窗挂到某格上（show / 重渲染后的 rebind 同一套参数） */
+        const toolbarBind = (td: HTMLElement, r: number, c: number, rebind: boolean) => {
+                const args = [td, data, r, c, toolbarCommit, flushActiveCell,
+                        () => onConvertToMd(grid), () => onConvertToHtml(grid), selOps, toolbarSyncCell,
+                        toolbarQueueInput, toolbarFlushInput, toolbarRefocus] as const;
+                if (rebind) toolbar.rebind(...args);
+                else toolbar.show(...args);
+        };
+        /** 浮窗挂载（2026-10-31：focus 处理器与 pointerdown 自愈共用接线；问题1 起选框锚点也走这里） */
+        const showBarForCell = (td: HTMLElement) => {
+                const { r, c } = tdCoords(td);
+                if (r < 0 || c < 0) return;
+                showEditingUi();
+                updateEdgeBars();
+                syncFillHandle();
+                if (Platform.isDesktop && !settings.enableDesktopToolbar) return;
+                if ((Platform.isMobile || Platform.isTablet) && !settings.enableMobileToolbar) return;
+                toolbarBind(td, r, c, false);
+        };
+        /** 问题1：选框在场 ⇒ 浮窗在场。浮窗原本只随 td focus 挂载：没聚焦任何格就直接
+         *  Ctrl+Shift 框选 / 双击选格，或焦点被挪到命令面板这类"不清选框"的地方时，选框出来了
+         *  浮窗却不在——合并 / 加粗 / 对齐这些批量操作全在浮窗上，选了没处点。
+         *  按锚点格重挂（已在场则不动）：表内有焦点 → 聚焦格；否则选框左上角的格。 */
+        const ensureSelectionBar = () => {
+                if (!selRects.length || !table.closest('.cm-editor')) return;
+                const ae = document.activeElement;
+                let td: HTMLElement | null = null;
+                if (ae instanceof HTMLElement && ae.matches('td') && table.contains(ae)) td = ae;
+                if (!td) {
+                        const rc = selRects[0];
+                        td = cellMap[rc?.r1]?.[rc?.c1] ?? null;
+                }
+                if (!td || toolbar.shownFor(td)) return;
+                showBarForCell(td);
+        };
+        // 任务5：按住加号拖动 → 淡色预览 → 松手批量定型；单击仍只加一行/列。
+        // 阈值按"每格 0.75 个表格单位"计算：拖过 0.75*unit 显示第 1 格，每再多 0.75*unit 多显示 1 格。
+        const clearExpandPreview = () => {
+                wrap.parentElement?.querySelectorAll('.vt-expand-preview').forEach(el => el.remove());
+                document.querySelectorAll('.vt-expand-preview').forEach(el => el.remove());
+        };
+        const showExpandPreview = (count: number) => {
+                clearExpandPreview();
+                if (count <= 0) return;
+                const wr = wrap.getBoundingClientRect();
+                const tr = table.getBoundingClientRect();
+                const preview = document.body.createDiv({ cls: 'vt-expand-preview vt-expand-row' });
+                // 问题8：层级交回 CSS（z-index:1），避免压在 Obsidian 顶条之上；
+                // 预览同样是 body 直挂 fixed → 高度按编辑区剩余空间截断，绝不越出 .cm-scroller
+                const doc = editorRect();
+                const unit = (data.rowHeights?.[data.rowHeights.length - 1] ?? 28);
+                const maxH = Math.max(0, doc.bottom - (tr.bottom + 2) - 2);
+                preview.style.left = `${Math.round(wr.left)}px`;
+                preview.style.top = `${Math.round(Math.min(tr.bottom + 2, doc.bottom - 2))}px`;
+                preview.style.width = `${Math.round(Math.min(tr.width, wr.width))}px`;
+                preview.style.maxHeight = `${Math.round(maxH)}px`;
+                const cols = grid[0]?.length ?? 1;
+                for (let i = 0; i < count; i++) {
+                        const line = preview.createDiv({ cls: 'vt-expand-preview-line' });
+                        line.style.height = `${unit}px`;
+                        for (let c = 0; c < cols; c++) line.createDiv({ cls: 'vt-expand-preview-cell' });
+                }
         };
         // 按下即执行（pointerdown 统一鼠标/触摸）：iPad 上 touchstart 的默认行为会把焦点从 td 拉走
         // （条非可聚焦 → 离焦 → 条消失 → 点击落空），preventDefault pointerdown 拦不住它，
         // 必须 touchstart 也 preventDefault 才能保住焦点链路。
-        for (const bar of [addRowBar, addColBar]) {
-                bar.addEventListener('touchstart', (e) => e.preventDefault(), { passive: false });
-                bar.addEventListener('pointerdown', (e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        if (e.button !== 0 && e.pointerType === 'mouse') return;
-                        hideEdgeBars();
-                        if (bar === addRowBar) addRowAtEnd();
-                        else addColAtEnd();
-                });
-        }
+        addRowBar.addEventListener('touchstart', (e) => e.preventDefault(), { passive: false });
+        addColBar.addEventListener('touchstart', (e) => e.preventDefault(), { passive: false });
+        addColBar.addEventListener('pointerdown', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                if (e.button !== 0 && e.pointerType === 'mouse') return;
+                // 问题4：列方向只做最简单的一次点击（多列拖拽扩展按用户要求已取消）
+                addColAtEnd();
+        });
+        addRowBar.addEventListener('pointerdown', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                if (e.button !== 0 && e.pointerType === 'mouse') return;
+                if (!settings.enablePlusDragExpand) {
+                        addRowAtEnd();
+                        return;
+                }
+                // 问题4：拖拽态不隐藏加号（用户令：隐藏后反而触发不了拖拽状态）。
+                // 只在 pointerup 落定后才按新焦点重算显隐（updateEdgeBars）
+                draggingExpand = true;
+                const start = e.clientY;
+                const unit = (data.rowHeights?.[data.rowHeights.length - 1] ?? 28);
+                let count = 0;
+                const move = (ev: PointerEvent) => {
+                        const next = Math.max(0, Math.floor((ev.clientY - start) / (unit * 0.75)));
+                        if (next !== count) { count = next; showExpandPreview(count); }
+                };
+                const finish = () => {
+                        window.removeEventListener('pointermove', move);
+                        window.removeEventListener('pointerup', finish);
+                        window.removeEventListener('pointercancel', finish);
+                        window.clearTimeout(staleGuard);
+                        draggingExpand = false;
+                        clearExpandPreview();
+                        flushActiveCell();
+                        const n = count > 0 ? count : 1;
+                        insertRowsBelow(grid, grid.length - 1, n);
+                        noteInsertedRows(data, grid.length - n, n, settings.defaultRowHeight);
+                        applyFocusRestore(0, 0, false);
+                        onCommit(serialize(data));
+                        updateEdgeBars(); // 落定后按新焦点重显加号
+                };
+                // 拖拽中表格被销毁（切阅读模式/编辑）时清掉 body 级预览残影
+                const staleGuard = window.setTimeout(() => {
+                        if (!el.isConnected) {
+                                window.removeEventListener('pointermove', move);
+                                window.removeEventListener('pointerup', finish);
+                                window.removeEventListener('pointercancel', finish);
+                                draggingExpand = false;
+                                clearExpandPreview();
+                        }
+                }, 800);
+                window.addEventListener('pointermove', move);
+                window.addEventListener('pointerup', finish);
+                window.addEventListener('pointercancel', finish);
+        });
 
         /** 跳出表格：先清选区失焦（同步触发内容提交与编辑 UI 收起），再延迟把编辑器光标移到代码块上方/下方文本行 */
         const exitTable = (td: HTMLElement, direction: -1 | 1) => {
@@ -1776,6 +2434,60 @@ export function renderBlock(
                 cd.t = next;
                 onCommit(serialize(data));
         };
+
+        /** 不重建的补偿（见 cleanInstances）：公式格只在整表渲染时求值——就地重算显示态的公式格 */
+        const refreshFormulaCells = () => {
+                for (let r = 0; r < grid.length; r++) {
+                        for (let c = 0; c < (grid[0]?.length ?? 0); c++) {
+                                const cd = grid[r]?.[c];
+                                const td = cellMap[r]?.[c];
+                                // 正在编辑的格（wysiwyg）显示的是公式原文，不碰
+                                if (!cd || !td || !visible(cd) || isDiag(cd) || isWysiwyg(td)) continue;
+                                if (!/^=[A-Z]+\(/i.test(cd.t)) continue;
+                                populateCell(td, cd.t, grid, sourcePath, resolveImage, onTodoToggle(r, c), handleOpenLink);
+                        }
+                }
+        };
+        /** 本实例登记到宿主 el 上（见 hostInstances）：下一轮处理器在同一个 el 上跑时据此沿用 / 接管 */
+        let handoverOut: string | null = null;
+        hostInstances.set(el, {
+                clean: null,
+                live: () => table.isConnected && el.contains(table),
+                refresh: refreshFormulaCells,
+                get handedOver() { return handoverOut; },
+                takeOver: (incoming: string): string | null => {
+                        if (!pendingDirty) return null;
+                        const mine = serialize(data);
+                        if (sameSource(mine, incoming)) return null; // 脏标记只是没清：内容与文件一致
+                        // 文件必须还是我上次写回的样子，否则是外部改动（撤销 / 别处编辑）→ 以文件为准
+                        if (!sameSource(lastCommittedSource, incoming)) return null;
+                        flushDiagZone();
+                        const out = serialize(data);
+                        pendingDirty = false;
+                        // 光标：每敲一键都登记过（projectActiveCellNow），此刻就是最新位置。接管触发的
+                        // 重渲染也要把焦点接回原处——没有恢复请求就登记一个，有的（上次写回时的旧光标、
+                        // 同一格）换成最新的；创建表格的请求（带 expires）与指向别格的请求不碰
+                        const req = pendingFocusRestore;
+                        if (lastCaretRC && lastCaretOffset != null && (!req || (req.expires === undefined
+                                && req.r === lastCaretRC.r && req.c === lastCaretRC.c))) {
+                                pendingFocusRestore = {
+                                        r: lastCaretRC.r, c: lastCaretRC.c, caretAtEnd: false,
+                                        textOffset: lastCaretOffset, textOffsetEnd: lastCaretEnd,
+                                };
+                        }
+                        handoverOut = out; // 先记后交：提交同步重入处理器时那一轮据此登记 clean
+                        commit();
+                        return out;
+                },
+        });
+        /** 登记"即将写回的源码写出后 DOM 已与之一致"（见 hostInstances ①）：宿主因它重跑 postProcessor
+         *  时不重建本实例。必须在 onCommit 之前调用——宿主的处理器可能在 replaceRange 里同步重入 */
+        const markClean = (out: string) => {
+                const inst = hostInstances.get(el);
+                if (inst) inst.clean = { source: out, at: Date.now() };
+        };
+        // 按接管代为落盘的源码建的表：那次落盘也会让宿主再跑一次处理器——沿用本实例，别再重建一遍
+        if (builtFromHandover) markClean(source);
 
         // iPad bug3：点表内新格时旧格 blur 的延迟判定先于新格 focus 执行（WebKit 触摸聚焦慢一拍），
         // 会被误判为"离表"→ commit 重建销毁用户正点击的格 → 要点两次才进编辑。
@@ -1873,9 +2585,12 @@ export function renderBlock(
                                 sourcePath,
                                 resolveImage,
                                 imgResizeEnabled: settings.enableImgResize,
+                                noColorFontWrapper: settings.noColorFontWrapper,
                                 onTodoToggle: onTodoToggle(r, c),
                                 onOpenLink: handleOpenLink,
                                 onMdGridPaste: (r0, c0, rows) => { pasteGridRows(r0, c0, rows, false); clearSelection(); },
+                                // 问题1：每个输入字符落盘一次（合帧），不再依赖 blur/layout-change
+                                onInput: () => queueInputCommit(),
                                 renderPasses: (el) => {
                                         renderInlineCode(el);
                                         renderMarkdown(el);
@@ -1926,28 +2641,8 @@ export function renderBlock(
                         });
 
                         // 浮窗重挂（2026-10-31）：focus 处理器与 pointerdown 自愈共用接线
-                        // （提取自原 focus 内联段，行为不变）
-                        const showBarFor = () => {
-                                showEditingUi();
-                                updateEdgeBars();
-                                syncFillHandle();
-                                if (Platform.isDesktop && !settings.enableDesktopToolbar) return;
-                                if ((Platform.isMobile || Platform.isTablet) && !settings.enableMobileToolbar) return;
-                                toolbar.show(td, data, r, c,
-                                        (s: string) => {
-                                                const shift = toolbar.consumeFocusShift();
-                                                applyFocusRestore(shift?.dr ?? 0, shift?.dc ?? 0, shift?.resetCaret ?? false);
-                                                onCommit(s);
-                                        },
-                                        flushActiveCell, () => onConvertToMd(grid), () => onConvertToHtml(grid), selOps,
-                                        // 浮窗文本类操作后按新 grid 源码重投聚焦格（防离焦投影回写旧值覆盖——不保存的根因）
-                                        (rr, cc) => {
-                                                const td2 = cellMap[rr]?.[cc];
-                                                const cd2 = grid[rr]?.[cc];
-                                                if (!td2 || !cd2 || isDiag(cd2) || !isWysiwyg(td2)) return;
-                                                resyncCellFromSource(td2, cd2.t);
-                                        });
-                        };
+                        // （接线本体在 showBarForCell，选框锚点 ensureSelectionBar 同走那里）
+                        const showBarFor = () => showBarForCell(td);
                         td.addEventListener('focus', () => {
                                 if (!td.closest('.cm-editor')) {
                                         td.blur();
@@ -1959,7 +2654,7 @@ export function renderBlock(
                                 // 模块级焦点登记（配套函数尾部 revive 回退链）：焦点被 CM/内核挪到
                                 // 编辑器容器后若发生被动重渲染（场景8），reviveRC 记不到（焦点已不在
                                 // el 内），回退用此登记恢复同格
-                                lastTableFocus = { host: el, r, c, at: Date.now() };
+                                lastTableFocus = { host: el, r, c, at: Date.now(), off: null, end: null };
                                 // 斜分格：不进 wysiwyg 段系统。状态登记在 zone 的 onZoneFocus 里，
                                 // 此处只负责把焦点路由到目标 zone（点空白处/键盘导航进入）
                                 if (isDiag(cellData)) {
@@ -2023,11 +2718,48 @@ export function renderBlock(
                                         };
 
                         td.addEventListener('blur', (e) => {
+                                // 问题6：焦点落进本表浮窗的弹出条（颜色输入框 / 字号滑条拿走了焦点）——这是
+                                // 在用工具，不是离表。旧路径把它当离表：退出 wysiwyg、hide 浮窗 → closePopups
+                                // 把滑条本身销毁，托条一碰就断、根本拖不了。这里只把编辑内容投影进 grid：
+                                // 编辑态、浮窗、弹出条都不动；弹出条关闭后由 schedulePopupSettle 按焦点实际落点收尾。
+                                // 去向同时看 relatedTarget 与 activeElement（各浏览器 blur 事件内 activeElement
+                                // 的更新时机不一致），排在 D 案 500ms 豁免之前——那条分支不排收尾定时器
+                                {
+                                        const rel = (e).relatedTarget as HTMLElement | null;
+                                        const toPopup = !!rel && !!rel.closest('.vt-c-strip, .vt-a-strip');
+                                        if (document.body.dataset.vtPopupOpen === '1' && toolbar.cellEl === td
+                                                && grid[r]?.[c] && !isDiag(grid[r][c]) && (toPopup || toolbarAnchorCell() === td)) {
+                                                const cellNow = grid[r][c];
+                                                const htmlS = normalizeCellHtml(stripRcHandles(isWysiwyg(td) ? projectSource(td) : td.innerHTML));
+                                                if (cellNow.t !== htmlS) {
+                                                        cellNow.t = normalizeCellNewlines(htmlS);
+                                                        pendingDirty = true;
+                                                }
+                                                // 光标 / 选区登记：焦点已不在格内、实时读不到，用按钮按下时的快照
+                                                const ss = toolbar.getSavedSel();
+                                                lastCaretRC = { r, c };
+                                                lastCaretOffset = ss ? ss.a : null;
+                                                lastCaretEnd = ss && ss.b > ss.a ? ss.b : null;
+                                                syncTableFocusCaret(r, c);
+                                                schedulePopupSettle(td, r, c);
+                                                return;
+                                        }
+                                }
                                 // D 案（2026-10-18）：点击本格引发的 blur 整体跳过——真机 CM/内核干预会把
                                 // activeElement 挪走（同格点击也触发 blur 离表判定），旧路径会投影转渲染态、
                                 // hide 浮窗、摘编辑态，且 focus 不重发 → 浮窗"干脆消失不回来"（换格再回才重现）。
-                                // 本格点击无离表语义：跳过全部收尾，内容兜底交给 pendingDirty/layout-change
-                                if (recentPointerTd === td && Date.now() - lastTablePointerDown < 500) return;
+                                // 本格点击无离表语义：跳过 UI 收尾，但编辑内容必须投影+落盘——
+                                // 用户可能下一步直接点 Obsidian 阅读模式按钮（widget 被摘除，
+                                // layout-change 可能先于/晚于摘除派发，漏掉就丢字）
+                                if (recentPointerTd === td && Date.now() - lastTablePointerDown < 500) {
+                                        const html = normalizeCellHtml(stripRcHandles(isWysiwyg(td) ? projectSource(td) : td.innerHTML));
+                                        const cellNow = grid[r]?.[c];
+                                        if (cellNow && cellNow.t !== html) {
+                                                cellNow.t = normalizeCellNewlines(html);
+                                                pendingDirty = true;
+                                        }
+                                        return;
+                                }
                                 // 真离表收尾（CM 挪移走 500ms 豁免分支的 return 不会到这里）：
                                 // 清模块级焦点登记，防 Tab/点表外离表后的重渲染把焦点抢回表格
                                 if (lastTableFocus?.host === el) lastTableFocus = null;
@@ -2059,11 +2791,16 @@ export function renderBlock(
                                         }
                                         // 表外点击佐证（onOutsidePointer 刚收过 pointerdown）：浮窗/选区
                                         // 已被那一层收走，这里只补侧边把手；纯劫持不动（归位时原样恢复）
-                                        if (Date.now() - lastOutsidePointerAt < 400) hideEditingUi();
+                                        // 问题1：选框还在就不能收编辑态——选框的操作全靠浮窗，收了就没处点
+                                        if (Date.now() - lastOutsidePointerAt < 400 && !selRects.length) hideEditingUi();
                                         // 劫持后若焦点永不归位：延迟兜底 commit，防编辑滞留内存
                                         window.setTimeout(() => {
+                                                // 先无条件落盘：切阅读模式可能已摘除 widget，不能因此丢掉编辑
+                                                if (pendingDirty && !table.contains(document.activeElement)) {
+                                                        pendingDirty = false;
+                                                        commitKeepingSelection();
+                                                }
                                                 if (!table.isConnected || table.contains(document.activeElement)) return;
-                                                if (pendingDirty) { commit(); pendingDirty = false; }
                                                 // 离表自动渲染（2026-11-18 题6 / 2026-11-19 TA：100ms）——
                                                 // 劫持分支只投影数据不渲染——焦点最终没归位（用户点表外
                                                 // 正文等）时，把该格渲染回显示态，块不停留源码态
@@ -2105,10 +2842,11 @@ export function renderBlock(
                                         // 支持相关目标的浏览器：沿用同步判定，行为不变
                                         const related = (e).relatedTarget as HTMLElement | null;
                                         if (related?.closest('.vt') !== td.closest('.vt')) {
-                                                commit();
+                                                commitKeepingSelection();
                                                 const uiClick = document.body.dataset.vtBarClick === '1'
                                                         || document.body.dataset.vtModeClick === '1';
-                                                if (!uiClick) {
+                                                // 问题1：选框在场时浮窗留着——批量操作（合并 / 加粗 / 对齐…）都在浮窗上
+                                                if (!uiClick && !selRects.length) {
                                                         toolbar.hide();
                                                         if (!table.contains(document.activeElement)) hideEditingUi();
                                                 }
@@ -2116,15 +2854,22 @@ export function renderBlock(
                                         }
                                 } else {
                                         window.setTimeout(() => {
-                                                if (!table.isConnected) return; // 表格已被销毁/替换（重渲染）：旧实例不再写回，防覆盖新内容
+                                                // task1 修复：widget 被换掉也要先落盘已投影的编辑内容。
+                                                // 旧实例写回有幂等保护（源码未变则 CM 事务无改动），不会覆盖新内容。
+                                                if (pendingDirty && !table.contains(document.activeElement)) {
+                                                        pendingDirty = false;
+                                                        commitKeepingSelection();
+                                                }
+                                                if (!table.isConnected) return;
                                                 if (table.contains(document.activeElement)) return; // 切格：焦点仍在表内
                                                 // iPad bug3：刚点过表内格子（触摸聚焦慢一拍，新格 focus 还在路上）
                                                 // → 不 commit 不收 UI，避免重建销毁用户正点击的格（点两次才进编辑）
                                                 if (Date.now() - lastTablePointerDown < 400) return;
-                                                commit();
+                                                commitKeepingSelection();
                                                 const uiClick = document.body.dataset.vtBarClick === '1'
                                                         || document.body.dataset.vtModeClick === '1';
-                                                if (!uiClick) {
+                                                // 问题1：选框在场时浮窗留着——批量操作（合并 / 加粗 / 对齐…）都在浮窗上
+                                                if (!uiClick && !selRects.length) {
                                                         toolbar.hide();
                                                         hideEditingUi();
                                                 }
@@ -2290,7 +3035,7 @@ export function renderBlock(
         });
 
         applyModeStyles(wrap, table, data, hsBar);
-        bindRcResizeHandles(table, data, false, () => {}, settings.enableRcScale);
+        bindRcResizeHandles(table, data, false, () => {}, settings.enableRcScale, settings.rcMinColWidth, settings.rcMinRowHeight);
         scheduleMathRender(table);
 
         // 任务7：表头底色。第一行存在纵向合并（rs>1）→ 底色停用并提示；拆分后恢复再提示
@@ -2349,6 +3094,9 @@ export function renderBlock(
                 }
                 refreshHeader();
                 applyTableStyle(); // 线风格/隔行随设置变更即时刷新（编辑态自动旁路）
+                // 任务3/问题3：RC 最小宽高滑条改动后必须重绑把手——
+                // bindRcResizeHandles 把 minWidth/minHeight 捕获在闭包里，不重绑则当前表仍用旧值
+                if (data.mode === 'RC') rerenderMode();
         };
         appearanceRegistry.set(el, refreshAppearance);
         refreshAppearance();
@@ -2386,23 +3134,9 @@ export function renderBlock(
                 const td = cellMap[fr]?.[fc];
                 if (td && ((Platform.isDesktop && settings.enableDesktopToolbar)
                         || ((Platform.isMobile || Platform.isTablet) && settings.enableMobileToolbar))) {
-                        toolbar.show(td, data, fr, fc,
-                                (s: string) => {
-                                        const shift = toolbar.consumeFocusShift();
-                                        applyFocusRestore(shift?.dr ?? 0, shift?.dc ?? 0, shift?.resetCaret ?? false);
-                                        onCommit(s);
-                                },
-                                flushActiveCell, () => onConvertToMd(grid), () => onConvertToHtml(grid), selOps,
-                                // 浮窗文本类操作后的重投（2026-11-01 补）：此处 show 会覆盖 focus 链
-                                // showBarFor 装的接线——旧表编辑请求被他表冒领消费时会在用户点击后
-                                // 跑到这里，缺参时 syncCell=空函数 → 片段格式化的 resync 空跑 →
-                                // 后续投影把旧 DOM 覆盖回 grid（写入丢 <i>/<b> 的根因）
-                                (rr, cc) => {
-                                        const td2 = cellMap[rr]?.[cc];
-                                        const cd2 = grid[rr]?.[cc];
-                                        if (!td2 || !cd2 || isDiag(cd2) || !isWysiwyg(td2)) return;
-                                        resyncCellFromSource(td2, cd2.t);
-                                });
+                        // 接线同 showBarForCell（toolbarCommit / toolbarSyncCell）：缺 syncCell 时
+                        // 片段格式化的 resync 会空跑，后续投影把旧 DOM 覆盖回 grid（写入丢 <i>/<b> 的根因）
+                        toolbarBind(td, fr, fc, false);
                 }
                 // bug4：多表重渲染期间滚动高度塌陷会把视图钳到文档顶部，
                 // 重渲染稳定后把视图拉回聚焦格（两帧后 + 250ms 兜底）
@@ -2434,6 +3168,8 @@ export function renderBlock(
                 focusRunnerLog.splice(0, focusRunnerLog.length - FOCUS_RUNNER_LOG_MAX);
         }
 
+        // 本轮渲染内已把焦点精确放回（编辑恢复请求同步聚焦成功）：后面的被动恢复不得再碰
+        let restoredNow = false;
         if (pendingFocusRestore) {
                 const req = pendingFocusRestore;
                 // 创建请求带目标源文本：多表文档里其它块重渲染不得偷走（源不匹配 → 留给目标块）
@@ -2446,26 +3182,67 @@ export function renderBlock(
                         // 不得冒领（留给新插入的目标块）
                         if (req.expires !== undefined && Date.now() > req.expires) pendingFocusRestore = null;
                 } else {
-                        pendingFocusRestore = null;
-                        const fr = req.r, fc = req.c, caretAtEnd = req.caretAtEnd, textOffset = req.textOffset ?? null;
-                        const isCreation = req.expires !== undefined;
-                        const tryInitialFocus = () => {
-                                const td = cellMap[fr]?.[fc];
-                                if (!td || !td.isConnected) {
-                                        // 本轮渲染的表格已被替换（创建时 CM 常连渲两轮）：
-                                        // 未过期则把请求挂回——renderBlock 不再跑时由轮询器兜底（widget 重建不重跑 processor）
-                                        if (isCreation && req.expires !== undefined && Date.now() < req.expires) {
-                                                pendingFocusRestore = req;
-                                        }
-                                        return;
-                                }
-                                if (document.activeElement === td || focusCell(fr, fc, caretAtEnd, textOffset)) {
+                    pendingFocusRestore = null;
+                    const fr = req.r, fc = req.c, caretAtEnd = req.caretAtEnd;
+                    const textOffset = req.textOffset ?? null;
+                    const textOffsetEnd = req.textOffsetEnd ?? null;
+                    const isCreation = req.expires !== undefined;
+                    /** 用户已经把焦点放到别处——提交后的重渲染不抢回。逐字落盘有节流：敲完最后一字立刻点表外 /
+                     *  Tab 走 / 关掉滑条，随后的提交照样带着恢复请求重渲染，没有这道判定焦点会被拽回表格
+                     *  （手机上还会顶出键盘）。判定与 isStealLikeFocus 同一套口径：
+                     *  - 游离的旧 td（内核还没把焦点归还 body）不算"别处"——那正是要恢复的空窗
+                     *  - 本表内 / 浮窗与弹出条上：不算别处
+                     *  - 真实目的地（侧栏、别的输入框、弹窗…）：用户放的焦点，不抢
+                     *  - 劫持形态（body / 本表之外的编辑器正文）：刚点过表外 = 用户自己点的，不抢；
+                     *    没有点过 = 内核 / CM 挪的（场景8），照旧抢回 */
+                    const userMovedFocusAway = (): boolean => {
+                            const holder = document.activeElement;
+                            if (holder == null || !holder.instanceOf(HTMLElement)) return false;
+                            if (!holder.isConnected) return false;
+                            if (table.contains(holder)) return false;
+                            if (holder.closest('.vt-bar, .vt-bottom-bar, .vt-c-strip, .vt-a-strip')) return false;
+                            if (!isStealLikeFocus(holder, table)) return true;
+                            return Date.now() - lastOutsidePointerAt < 2000;
+                    };
+                    /** 焦点还在弹出条上（字号滑条会话中触发了重渲染），且恢复目标就是弹出条引用的那一格：
+                     *  焦点不抢回格子——滑条还在手里；浮窗连同弹出条接到同一格的新 td 上即可 */
+                    const popupCell = toolbar.cellRC;
+                    const holder0 = document.activeElement;
+                    const rebindPopup = !isCreation && toolbar.popupOpen && popupCell != null
+                            && popupCell.r === fr && popupCell.c === fc
+                            && holder0 != null && holder0.instanceOf(HTMLElement)
+                            && !!holder0.closest('.vt-c-strip, .vt-a-strip');
+                    const rebindNow = (): boolean => {
+                            const tdP = cellMap[fr]?.[fc];
+                            if (!tdP || !tdP.isConnected) return false;
+                            // 先接手浮窗再进编辑态：showEditingUi 会让旧实例退出编辑态，旧实例只收
+                            // "还归它管"的浮窗（见 registryEntry.deactivate）——弹出条因此得以延续
+                            toolbarBind(tdP, fr, fc, true);
+                            showEditingUi();
+                            restoredNow = true;
+                            disarmFocusRestore();
+                            return true;
+                    };
+                    const tryInitialFocus = (): boolean => {
+                        const td = cellMap[fr]?.[fc];
+                        if (!td || !td.isConnected) {
+                            // 本轮渲染的表格已被替换（创建时 CM 常连渲两轮）：
+                            // 未过期则把请求挂回——renderBlock 不再跑时由轮询器兜底（widget 重建不重跑 processor）
+                            if (isCreation && req.expires !== undefined && Date.now() < req.expires) {
+                                pendingFocusRestore = req;
+                            }
+                            return false;
+                        }
+                        if (!isCreation && userMovedFocusAway()) return false;
+                        if (document.activeElement === td || focusCell(fr, fc, caretAtEnd, textOffset, textOffsetEnd)) {
                                         if (document.activeElement === td) {
+                                                // 焦点恢复空窗里截留的按键补发（见 installFocusNet）
+                                                flushPendingKeys(td);
                                                 finishInitialFocus(fr, fc);
-                                                return;
+                                                return true;
                                         }
                                 }
-                                if (!isCreation) return; // 编辑恢复请求：一次不成功即放弃（原行为）
+                                if (!isCreation) return false; // 编辑恢复请求：一次不成功即放弃（原行为）
                                 // 创建请求：宿主编辑器会反复夺焦（CM 渲染完成后回焦正文），
                                 // 有效期内每 150ms 重夺一次；用户主动聚焦别处（非编辑器/非 body）则让位
                                 if (req.expires !== undefined && Date.now() < req.expires) {
@@ -2475,8 +3252,21 @@ export function renderBlock(
                                                 && !holder.closest('.cm-editor');
                                         if (!yieldsToUser) window.setTimeout(tryInitialFocus, 150);
                                 }
+                                return false;
                         };
-                        window.requestAnimationFrame(tryInitialFocus);
+                        if (rebindPopup) {
+                                // 新格还没挂上（先建后挂）→ 下一帧再接
+                                if (!rebindNow()) window.requestAnimationFrame(() => { if (!rebindNow()) disarmFocusRestore(); });
+                        } else if (isCreation) {
+                                window.requestAnimationFrame(tryInitialFocus);
+                        } else if (!(restoredNow = tryInitialFocus())) {
+                                // 编辑恢复：先同步聚焦了一次——新 td 此刻已可聚焦的话，焦点在同一个任务里就
+                                // 接上，重建期间排队的按键派发时焦点已经就位，没有空窗。
+                                // 没成（容器尚未挂载 / 用户已把焦点放到别处）→ 下一帧再试一次；仍不行就放弃并停止截留按键
+                                window.requestAnimationFrame(() => {
+                                        if (!tryInitialFocus()) disarmFocusRestore();
+                                });
+                        }
                 }
         }
 
@@ -2487,15 +3277,17 @@ export function renderBlock(
         // 回退链（场景8）：焦点先被 CM/内核挪到编辑器容器、重渲染随后发生 → reviveRC 记不到，
         // 用模块级 lastTableFocus（td focus 时登记，真离表已清）恢复同格；表外点击 2s 内不抢
         //（点表外引发的光标离开代码块 widget 重建属用户真离表，不得抢回焦点）
-        if (!pendingFocusRestore) {
+        // 精确恢复已在上面同步完成的，这里不能再调无偏移的 focusCell——它会把光标拨回格首
+        if (!pendingFocusRestore && !restoredNow) {
                 const rc = reviveRC
                         ?? (lastTableFocus && lastTableFocus.host === el
                                 && Date.now() - lastTableFocus.at < 2000
                                 && Date.now() - lastOutsidePointerAt > 2000
-                                ? { r: lastTableFocus.r, c: lastTableFocus.c } : null);
+                                ? { r: lastTableFocus.r, c: lastTableFocus.c, off: lastTableFocus.off, end: lastTableFocus.end } : null);
                 if (rc) {
                         const tdRv = cellMap[rc.r]?.[rc.c];
-                        if (tdRv?.isConnected) focusCell(rc.r, rc.c);
+                        // 带上记下的光标位置（没有就还是落格首）
+                        if (tdRv?.isConnected) focusCell(rc.r, rc.c, false, rc.off, rc.end);
                 }
         }
 
@@ -2845,7 +3637,7 @@ function renderMarkdown(root: HTMLElement) {
         let node: Node | null;
         while ((node = walker.nextNode())) {
                 const text = node.textContent;
-                if (!text || !/[*_~=`]/.test(text)) continue;
+                if (!text || !/[*_~=`#]/.test(text)) continue;
                 if (node.parentElement?.closest('b, i, mark, s, a, code, img, label')) continue;
                 targets.push(node as Text);
         }

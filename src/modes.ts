@@ -4,6 +4,7 @@
 
 import { Platform, setIcon } from 'obsidian';
 import type { VtData, VtMode } from './builder';
+import type { VtSettings } from './main';
 
 /** RC 角标/把手防重绑标记：用交叉类型挂自定义标记，替代无类型断言（官方 eslint 禁 any） */
 type VtRcBindFlags = HTMLElement & {
@@ -207,6 +208,8 @@ export function bindRcResizeHandles(
         editing: boolean,
         onUpdate: () => void,
         enabled = true,
+        minWidth = 40,
+        minHeight = 24,
 ) {
         const wrap = table.closest<HTMLElement>('.vt-table-wrap');
         if (!wrap) return;
@@ -314,7 +317,7 @@ export function bindRcResizeHandles(
                         try { colHandle.setPointerCapture(e.pointerId); } catch { /* ignore */ }
 
                         const onMove = (ev: PointerEvent) => {
-                                const newW = Math.max(40, Math.round(startW + (ev.clientX - startX)));
+                                const newW = Math.max(minWidth, Math.round(startW + (ev.clientX - startX)));
                                 data.colWidths![c] = newW;
                                 const colgroup = table.querySelector('colgroup');
                                 const col = colgroup?.children[c] as HTMLElement | undefined;
@@ -372,7 +375,7 @@ export function bindRcResizeHandles(
                         try { rowHandle.setPointerCapture(e.pointerId); } catch { /* ignore */ }
 
                         const onMove = (ev: PointerEvent) => {
-                                const newH = Math.max(24, Math.round(startH + (ev.clientY - startY)));
+                                const newH = Math.max(minHeight, Math.round(startH + (ev.clientY - startY)));
                                 data.rowHeights![r] = newH;
                                 tr.style.height = `${newH}px`;
                                 // rowSpan>1 的格子不锁 minHeight：跨行格的高度需求会被浏览器
@@ -466,13 +469,13 @@ export function bindRcResizeHandles(
                 const applyPreview = (dx: number, dy: number) => {
                         // 均分 + 逐项钳制（撞最小值的列/行固定，其余仍按均分增量）
                         for (let c = 0; c < cols; c++) {
-                                const w = Math.max(40, Math.round(startWs[c] + dx / cols));
+                                const w = Math.max(minWidth, Math.round(startWs[c] + dx / cols));
                                 data.colWidths![c] = w;
                                 const col = colgroup?.children[c] as HTMLElement | undefined;
                                 if (col) col.style.width = `${w}px`;
                         }
                         rows.forEach((tr, r) => {
-                                const h = Math.max(24, Math.round(startHs[r] + dy / rows.length));
+                                const h = Math.max(minHeight, Math.round(startHs[r] + dy / rows.length));
                                 data.rowHeights![r] = h;
                                 tr.style.height = `${h}px`;
                                 // 同行高把手：rowSpan>1 的格子不锁 minHeight（跨行分摊会误撑别的行）

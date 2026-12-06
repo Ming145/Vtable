@@ -24,7 +24,7 @@
  *  - 渲染态段源码 = data-src（原文，不可能被编辑污染）
  */
 
-import { normalizeCellNewlines } from './builder';
+import { normalizeCellNewlines, tagColor } from './builder';
 import { parseMarkdownTable } from './paste-grid';
 import { parseTrustedHtml } from './html';
 
@@ -33,6 +33,8 @@ export interface WysiwygCtx {
         resolveImage: (linkText: string) => string | null;
         /** 图片缩放柄开关（设置项）：关闭时嵌入图片不挂 L 形拖柄 */
         imgResizeEnabled?: boolean;
+        /** 任务10：颜色/字号标签永不显示包裹、禁止手动编辑包裹 */
+        noColorFontWrapper?: boolean;
         onTodoToggle?: (idx: number, checked: boolean) => void;
         onOpenLink?: (linkText: string) => void;
         /** 复用 render.ts 的渲染 pass（renderInlineCode/renderMarkdown/renderImages/renderWikiLinks/renderTodos） */
@@ -41,6 +43,9 @@ export interface WysiwygCtx {
          *  点击格激活即 wysiwyg 态，paste 走本模块 capture handler —— md 检测必须在此、
          *  经回调回 render 闭包执行网格写入 */
         onMdGridPaste?: (r0: number, c0: number, rows: string[][]) => void;
+        /** 问题1：每打一个字符落盘一次。输入/程序化编辑完成后回调（IME 拼字期间不调，
+         *  compositionend 补一次）——render.ts 合帧后 flush + commit(true)，切换视图不丢字 */
+        onInput?: () => void;
 }
 
 export type SegKind = 'text' | 'md' | 'br' | 'void-img' | 'void-entity';
@@ -64,10 +69,68 @@ const HTML_PAIR_TAGS = new Set([
         'b', 'i', 'u', 's', 'em', 'strong', 'mark', 'sub', 'sup',
         'small', 'big', 'font', 'span', 'kbd', 'del', 'ins', 'cite', 'q', 'abbr',
 ]);
+
+/** 任务10：颜色/字号/加粗等格式包裹段识别。
+ *  问题7：原判定只看段首且只认颜色/字号——加粗、或颜色与其它 HTML（如 <b>）共存时
+ *  漏掉，打字立刻切源码。这里改为段内任意位置出现格式标签都不揭示源码；
+ *  其它 HTML 仍在渲染态正常显示（交给 renderSegContent 的 HTML 直通）。 */
+function isNoWrapSegEl(el: Element | null): boolean {
+        if (!(el instanceof HTMLElement) || !el.classList.contains(SEG_CLS)) return false;
+        if (el.dataset.kind !== 'md') return false;
+        const raw = el.dataset.src ?? '';
+        return /<(?:span\b[^>]*style=["'][^"']*\b(?:color|font-size)\s*[:=]|font\b|small\b|big\b|b\b|strong\b|i\b|em\b|u\b|s\b|mark\b)/i.test(raw);
+}
 /** text 段推进时停下的「潜在块开头」字符 */
-const TRIGGER_RE = /[*`~=$[!<&_]/;
+const TRIGGER_RE = /[*`~=$[!<&_#]/;
 /** 输入这些字符后必须重建段结构 */
-const SYNTAX_INPUT_RE = /[`*_~=$[\]!<&]/;
+const SYNTAX_INPUT_RE = /[`*_~=$[\]!<&#]/;
+
+/** 问题7：从 contentStart 起找同名标签的配对闭合，返回「段全文长度」（= 闭合标签末尾），找不到返回 -1。
+ *  只数同名标签的深度：<span>A<span>B</span>C</span> 在内层闭合处深度仍为 1，
+ *  继续走到外层闭合才归零。自闭合 `<tag/>` 不计深度。大小写不敏感（HTML 语义）。 */
+function matchPairClose(line: string, contentStart: number, tag: string): number {
+        const lower = line.toLowerCase();
+        const name = tag.toLowerCase();
+        let depth = 1;
+        let pos = contentStart;
+        while (pos < line.length) {
+                const lt = lower.indexOf('<', pos);
+                if (lt < 0) return -1;
+                if (lower.startsWith(`</${name}>`, lt)) {
+                        depth -= 1;
+                        const closeEnd = lt + name.length + 3;
+                        if (depth === 0) return closeEnd;
+                        pos = closeEnd;
+                        continue;
+                }
+                // 同名开标签：<name 后必须紧跟空白/'>'/'/'（避免 <spanx>）且非自闭合
+                if (lower.startsWith(`<${name}`, lt)) {
+                        const nextCh = lower[lt + name.length + 1] ?? '';
+                        if (nextCh === '>' ) {
+                                depth += 1;
+                                pos = lt + name.length + 2;
+                                continue;
+                        }
+                        if (nextCh === '/' ) {
+                                // 自闭合 <name/>
+                                const gt = lower.indexOf('>', lt);
+                                if (gt < 0) return -1;
+                                pos = gt + 1;
+                                continue;
+                        }
+                        if (/\s/.test(nextCh)) {
+                                const gt = lower.indexOf('>', lt);
+                                if (gt < 0) return -1;
+                                if (lower[gt - 1] === '/') { pos = gt + 1; continue; } // <name .../>
+                                depth += 1;
+                                pos = gt + 1;
+                                continue;
+                        }
+                }
+                pos = lt + 1;
+        }
+        return -1;
+}
 
 export function parseSegments(src: string): Seg[] {
         const segs: Seg[] = [];
@@ -99,6 +162,9 @@ export function parseSegments(src: string): Seg[] {
                 if ((m = /^!\[([^\]\n]*)\]\(([^)\s]+)\)/.exec(lineRest))) { pushVoid('void-img', m[0]); continue; }
                 if ((m = /^!\[\[([^\]\n]+)\]\]/.exec(lineRest))) { pushVoid('void-img', m[0]); continue; }
 
+                // 2.5) 任务12：# 标签块——# 后到空格闭合，空格不入块；所见即所得普通块
+                if ((m = /^#([^\s<#][^\s<]*)/.exec(lineRest))) { pushMd(m[0], 1, 0); continue; }
+
                 // 3) 数学（$ 与 $$，同行；与现有渲染管线一致不跨行）
                 if ((m = /^\$\$([^$\n]+?)\$\$/.exec(lineRest))) { pushMd(m[0], 2, 2); continue; }
                 if ((m = /^\$(?!\s)([^$\n]*?\S)\$/.exec(lineRest))) { pushMd(m[0], 1, 1); continue; }
@@ -123,10 +189,13 @@ export function parseSegments(src: string): Seg[] {
                 // 7) HTML 对称标签（<b>x</b>、<span style="..">x</span> 等，同行；<br>/<img> 已在上面 void 处理）
                 if ((m = /^<([a-zA-Z][a-zA-Z0-9]*)((?:\s[^<>]*)?)>/.exec(lineRest)) && HTML_PAIR_TAGS.has(m[1].toLowerCase())) {
                         const tag = m[1];
-                        const closeIdx = lineRest.toLowerCase().indexOf(`</${tag.toLowerCase()}>`, m[0].length);
-                        if (closeIdx > m[0].length) {
-                                const closeLen = tag.length + 3;
-                                pushMd(lineRest.slice(0, closeIdx + closeLen), m[0].length, closeLen);
+                        // 问题7：原来取第一个 </tag> 就当闭合——嵌套同名标签
+                        // （<span>A<span>B</span>C</span>）会把内层闭合当成外层结束，段被截断：
+                        // 外层剩余 </span> 以字面出现在格内、颜色/字号只罩到内层闭合处。
+                        // 改为同名开/闭标签的深度扫描，深度归零处才是本段闭合。
+                        const rawLen = matchPairClose(lineRest, m[0].length, tag);
+                        if (rawLen > 0) {
+                                pushMd(lineRest.slice(0, rawLen), m[0].length, tag.length + 3);
                                 continue;
                         }
                 }
@@ -169,6 +238,11 @@ const SEG_CLS = 'vt-seg';
 
 export function isWysiwyg(td: HTMLElement): boolean {
         return td.dataset.vtWysiwyg === '1';
+}
+
+/** 问题1：该格是否正处于 IME 拼字中（合帧落盘回调须避开——commit 重写 DOM 会摧毁拼字会话） */
+export function isComposingCell(td: HTMLElement): boolean {
+        return tdStates.get(td)?.composing === true;
 }
 
 /** 进入所见即所得编辑：构建段 DOM（默认全渲染态，text 段恒源码） */
@@ -321,6 +395,15 @@ function renderSegContent(el: HTMLElement, seg: Seg, ctx: WysiwygCtx): void {
                         if (ctx.imgResizeEnabled !== false) attachImgResize(el);
                         break;
                 default: {
+                        // 任务12：# 标签块——普通所见即所得块，内容哈希浅色大圆角胶囊
+                        if (seg.kind === 'md' && seg.raw.startsWith('#')) {
+                                const content = seg.raw.slice(1);
+                                const c = tagColor(content);
+                                const pill = el.createSpan({ cls: 'vt-tag-pill', text: content });
+                                pill.style.backgroundColor = c.bg;
+                                pill.style.color = c.fg;
+                                break;
+                        }
                         // 行内代码段（反引号包裹）不走 HTML 直通：parseTrustedHtml 会把代码内的
                         // <div> 等标签解析成真元素（2026-10-24 10:29 用户实锤"` 包不住 html 代码
                         // 块，会被渲染"）。代码内容是纯字面文本，直接 code>textContent 渲染——
@@ -471,16 +554,164 @@ function isVoidRenderEl(n: Node | undefined): boolean {
         return n.classList.contains(SEG_CLS) && n.dataset.view === 'render' && (n.dataset.kind ?? '').startsWith('void');
 }
 
-/** el 内 text node 流偏移（渲染段：渲染文本坐标） */
+/** el 内 text node 流偏移（渲染段：渲染文本坐标）。
+ *  问题2：target 可以是元素节点——鼠标拖选跨嵌套 span 时，选区端点常落在元素上
+ *  （endContainer = 外层 span、offset = 子节点下标）。旧实现对元素端点一律返回
+ *  "整段文字长度"，选区终点被算到段尾 → 局部改色变成整段改色。改为：元素端点取
+ *  "该位置之前"的文字长度（Range 投影），与文本节点端点同一坐标。 */
 function textOffsetWithin(el: HTMLElement, target: Node, offset: number): number {
-        let acc = 0;
+        if (target.nodeType === Node.TEXT_NODE) {
+                let acc = 0;
+                const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+                let n: Node | null;
+                while ((n = walker.nextNode())) {
+                        if (n === target) return acc + offset;
+                        acc += n.textContent?.length ?? 0;
+                }
+                return acc;
+        }
+        if (target !== el && !el.contains(target)) {
+                // 目标在段外（ td 自身等）：按"整段之后"计
+                const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+                let acc = 0;
+                let n: Node | null;
+                while ((n = walker.nextNode())) acc += n.textContent?.length ?? 0;
+                return acc;
+        }
+        try {
+                const probe = document.createRange();
+                probe.selectNodeContents(el);
+                probe.setEnd(target, offset);
+                return probe.toString().length;
+        } catch {
+                let acc = 0;
+                const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+                let n: Node | null;
+                while ((n = walker.nextNode())) acc += n.textContent?.length ?? 0;
+                return acc;
+        }
+}
+
+/** 跳过 <...> 标签（属性值引号内的 '>' 不算结束），返回标签之后的位置。
+ *  问题7.2：源码偏移映射必须知道标签占多少源码字符，不能按渲染文本 1:1 算。 */
+function skipTag(s: string, start: number): number {
+        let i = start + 1;
+        let quote = '';
+        while (i < s.length) {
+                const ch = s[i];
+                if (quote) {
+                        if (ch === quote) quote = '';
+                } else if (ch === '"' || ch === "'") {
+                        quote = ch;
+                } else if (ch === '>') {
+                        return i + 1;
+                }
+                i += 1;
+        }
+        return s.length;
+}
+
+/** 实体 `&nbsp;` 的结束位置（不是实体返回 -1） */
+function entityEnd(s: string, start: number): number {
+        if (s[start] !== '&') return -1;
+        const semi = s.indexOf(';', start);
+        if (semi <= start + 1 || semi - start > 12) return -1;
+        return semi + 1;
+}
+
+/** 渲染文字偏移 → 段内容源码偏移（content 局部，不含段 prefix）。
+ *  问题7.2：`<span style="color:#3498db">B3C4<span style="font-size:22px">B251…</span>…`
+ *  这类嵌套 HTML 中，渲染文字 1 字在源码内容里可能有十几个标签字符，必须扫描源码：
+ *  标签整段计源码、实体计 1 个渲染字、文字 1:1。原实现按文字节点累加（标签算 0），
+ *  内层标签之后的偏移全部偏小 → 点字中段光标被放回前文（"闪一下跳到边缘"的根因）。
+ *  snapToText（问题2，选区端点专用）：文字数刚到 target 时，端点落在紧随其后的标签【之前】——
+ *  `<b>BC</b>` 选到 C 为止，终点在 </b> 之前。默认（光标用）保持旧行为：先越过标签再判断。 */
+function renderOffToContentSourceOff(content: string, target: number, snapToText = false): number {
+        let render = 0;
+        let i = 0;
+        while (i < content.length) {
+                if (snapToText && render >= target) return i;
+                const ch = content[i];
+                if (ch === '<') { i = skipTag(content, i); continue; }
+                if (ch === '&') {
+                        const ee = entityEnd(content, i);
+                        if (ee > 0) {
+                                if (render >= target) return i;
+                                render += 1;
+                                i = ee;
+                                continue;
+                        }
+                }
+                if (render >= target) return i;
+                render += 1;
+                i += 1;
+        }
+        return content.length;
+}
+
+/** 段内容源码偏移 → 渲染文字偏移（renderOffToContentSourceOff 的逆）。
+ *  源码偏移落在标签/实体内部时，返回该结构之前的渲染位置（光标贴到结构前缘）。 */
+function contentSourceOffToRenderOff(content: string, src: number): number {
+        let render = 0;
+        let i = 0;
+        while (i < content.length && i < src) {
+                const ch = content[i];
+                if (ch === '<') {
+                        const next = skipTag(content, i);
+                        if (next > src) return render; // 偏移落在标签内部 → 标签前缘
+                        i = next;
+                        continue;
+                }
+                if (ch === '&') {
+                        const ee = entityEnd(content, i);
+                        if (ee > 0) {
+                                if (ee > src) return render; // 偏移落在实体内 → 实体前缘
+                                render += 1;
+                                i = ee;
+                                continue;
+                        }
+                }
+                render += 1;
+                i += 1;
+        }
+        return render;
+}
+
+/** 渲染段内「渲染文字偏移」→ 段源码内容偏移（含段 prefix 补偿）。 */
+function segContentSourceOffset(host: HTMLElement, node: Node, offset: number, snapToText = false): number {
+        const raw = host.dataset.src ?? '';
+        const prefix = segPrefix(host);
+        const suffix = segSuffix(host);
+        const content = raw.slice(prefix, Math.max(prefix, raw.length - suffix));
+        const target = textOffsetWithin(host, node, offset);
+        // 行内代码段：内容里的 < > & 是字面文本，不按标签/实体扫描
+        if (raw.startsWith('`')) return prefix + Math.min(target, content.length);
+        return prefix + renderOffToContentSourceOff(content, target, snapToText);
+}
+
+/** 渲染段内源码偏移 → 渲染 DOM 落点（问题7.2 逆映射）。
+ *  local = 段内源码偏移（含 prefix）；返回渲染文字流中的 text node + offset。 */
+function renderSegDomPos(el: HTMLElement, local: number): { node: Node; offset: number } | null {
+        const raw = el.dataset.src ?? '';
+        const prefix = segPrefix(el);
+        const content = raw.slice(prefix, Math.max(prefix, raw.length - segSuffix(el)));
+        const contentOff = Math.max(0, Math.min(local - prefix, content.length));
+        // 行内代码段：内容按字面文本计（不跳标签）
+        const renderOff = raw.startsWith('`')
+                ? contentOff
+                : contentSourceOffToRenderOff(content, contentOff);
         const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+        let acc = 0;
+        let last: Text | null = null;
         let n: Node | null;
         while ((n = walker.nextNode())) {
-                if (n === target) return acc + offset;
-                acc += n.textContent?.length ?? 0;
+                const t = n as Text;
+                const len = t.length;
+                if (acc + len >= renderOff) return { node: t, offset: Math.max(0, Math.min(renderOff - acc, len)) };
+                acc += len;
+                last = t;
         }
-        return acc;
+        return last ? { node: last, offset: last.length } : null;
 }
 
 /** 源码态段内 DOM 位置 → 段内源码偏移（<br> 计 4 字符） */
@@ -572,6 +803,13 @@ export function caretSourceOffset(td: HTMLElement): number | null {
         if (loc.where === 'front') return s + segPrefix(loc.el);
         const prefix = segPrefix(loc.el);
         const contentLen = Math.max(0, raw.length - prefix - segSuffix(loc.el));
+        // 问题7.2：段源码含 HTML 标签（颜色/字号/加粗嵌套）时，渲染文字偏移 ≠ 源码偏移。
+        // 直接 prefix+渲染偏移 会算出偏小的位置，重建后光标被放回错误处
+        //（"点击块内先到正确位置、随后跳到段边缘"的根因之一）。按文本节点序列映射回源码。
+        // 行内代码段例外：反引号内是字面文本，< 不是标签（segContentSourceOffset 内部已分流）
+        if (raw.includes('<') && loc.where === 'inner') {
+                return s + segContentSourceOffset(loc.el, range.startContainer, range.startOffset);
+        }
         return s + prefix + Math.min(loc.innerF, contentLen);
 }
 
@@ -584,19 +822,21 @@ function totalLen(td: HTMLElement): number {
         return segs.length ? parseInt(segs[segs.length - 1].dataset.e ?? '0', 10) : 0;
 }
 
-/** 非折叠选区 → 源码区间 [a, b)（复制/剪切用） */
+/** 非折叠选区 → 源码区间 [a, b)（浮窗局部格式 / 复制剪切用）。
+ *  问题2：两端都"贴文字"——端点紧跟在文字后面时不越过紧随的标签（见 renderOffToContentSourceOff），
+ *  否则 `<b>BC</b>` 选 BC 的终点落到 </b> 之后，局部改色时分段位置就不对了 */
 export function selectionSourceRange(td: HTMLElement): { a: number; b: number } | null {
         const sel = window.getSelection();
         if (!sel || sel.rangeCount === 0) return null;
         const range = sel.getRangeAt(0);
         if (range.collapsed || !td.contains(range.startContainer) || !td.contains(range.endContainer)) return null;
-        const a = rangeOffset(td, range.startContainer, range.startOffset);
-        const b = rangeOffset(td, range.endContainer, range.endOffset);
+        const a = rangeOffset(td, range.startContainer, range.startOffset, true);
+        const b = rangeOffset(td, range.endContainer, range.endOffset, true);
         if (a == null || b == null) return null;
         return { a: Math.min(a, b), b: Math.max(a, b) };
 }
 
-function rangeOffset(td: HTMLElement, node: Node, offset: number): number | null {
+function rangeOffset(td: HTMLElement, node: Node, offset: number, snapToText = false): number | null {
         const tmp = document.createRange();
         try { tmp.selectNodeContents(td); } catch { return null; }
         try {
@@ -609,6 +849,9 @@ function rangeOffset(td: HTMLElement, node: Node, offset: number): number | null
         if ((host != null && host.instanceOf(HTMLElement)) && td.contains(host)) {
                 const s = parseInt(host.dataset.s ?? '0', 10);
                 if (host.dataset.view === 'src') return s + srcOffsetWithin(host, node, offset);
+                if (host.dataset.kind === 'md' && (host.dataset.src ?? '').includes('<')) {
+                        return s + segContentSourceOffset(host, node, offset, snapToText);
+                }
                 const f = textOffsetWithin(host, node, offset);
                 const raw = host.dataset.src ?? '';
                 const prefix = segPrefix(host);
@@ -689,6 +932,9 @@ export function placeCaretAtSourceOffset(td: HTMLElement, off: number): void {
         const segs = segEls(td);
         const sel = window.getSelection();
         if (!sel) return;
+        // 已脱离文档的格不碰文档选区：游离 td 上的延迟任务（排队的重建等）若在这里 removeAllRanges，
+        // 会把焦点已经落好的新格的光标清空（下一字敲到格首）。还没挂载的表同理——不抢别处的选区
+        if (!td.isConnected) return;
         swallowFakeSpaceAtBlockEnd(td, off); // 行尾块假空格吞噬（用户令 2026-10-23）
         const range = document.createRange();
 
@@ -774,6 +1020,19 @@ export function placeCaretAtSourceOffset(td: HTMLElement, off: number): void {
                         }
                         // 渲染段 / void：落在段边界（off==s → 段前；否则段后）
                         try {
+                                // 问题7.2：无包裹格式段（颜色/字号/加粗）永远保持渲染态，光标必须
+                                // 落进段内文字里——不能铆到段前后缘，否则"点中间 → 闪一下跳边缘"。
+                                // 用源码偏移逆映射到渲染文字流里的 text node。
+                                if (local > 0 && local < e - s && (el.dataset.src ?? '').includes('<')) {
+                                        const pos = renderSegDomPos(el, local);
+                                        if (pos) {
+                                                range.setStart(pos.node, pos.offset);
+                                                range.collapse(true);
+                                                sel.removeAllRanges();
+                                                sel.addRange(range);
+                                                return;
+                                        }
+                                }
                                 if (local <= 0) { range.setStartBefore(el); }
                                 else { range.setStartAfter(el); }
                                 range.collapse(true);
@@ -806,6 +1065,7 @@ function srcDomPos(el: HTMLElement, local: number): { node: Node; offset: number
 
 /** 源码偏移 → 非折叠选区（选区恢复用） */
 export function setRangeAtSourceOffsets(td: HTMLElement, a: number, b: number): void {
+        if (!td.isConnected) return; // 同 placeCaretAtSourceOffset：游离格不碰文档选区
         placeCaretAtSourceOffset(td, a);
         const sel = window.getSelection();
         if (!sel || sel.rangeCount === 0) return;
@@ -837,6 +1097,11 @@ function placeCaretInto(range: Range, td: HTMLElement, off: number): void {
                         const local = Math.max(0, Math.min(off - s, e - s));
                         if (el.dataset.view === 'src') {
                                 const pos = srcDomPos(el, local);
+                                if (pos) { range.setStart(pos.node, pos.offset); range.collapse(true); return; }
+                        }
+                        // 问题7.2：渲染段内部偏移 → 逆映射进渲染文字（与 placeCaretAtSourceOffset 同规则）
+                        if (el.dataset.view === 'render' && local > 0 && local < e - s && (el.dataset.src ?? '').includes('<')) {
+                                const pos = renderSegDomPos(el, local);
                                 if (pos) { range.setStart(pos.node, pos.offset); range.collapse(true); return; }
                         }
                         if (local <= 0) range.setStartBefore(el);
@@ -929,6 +1194,14 @@ export function execCellCommand(td: HTMLElement): boolean {
         return true;
 }
 
+/** 问题1：每打一个字符落盘一次。输入/程序化编辑完成后通知宿主（render.ts 合帧落盘）。
+ *  IME 拼字期间不通知（commit 会重写 DOM、摧毁拼字会话），compositionend 后的 rebuild 补一次。 */
+function notifyInput(td: HTMLElement, st: TdState): void {
+        if (st.composing) return;
+        if (!isWysiwyg(td)) return;
+        st.ctx.onInput?.();
+}
+
 /** td 创建时绑定（幂等）；事件在 vtWysiwyg=1 时才生效 */
 export function attachWysiwyg(td: HTMLElement, ctx: WysiwygCtx): void {
         if (tdStates.has(td)) return;
@@ -971,8 +1244,9 @@ export function attachWysiwyg(td: HTMLElement, ctx: WysiwygCtx): void {
                         window.setTimeout(fixColonCaret, 800);
                 }
                 scheduleRebuild(td, st, false); // compEnd 派发过程会重置选区，快照不可信
+                // 问题1：拼字结束补一次落盘（拼字期间不落盘，避免 commit 重写 DOM 摧毁会话）
+                notifyInput(td, st);
         });
-
         /** composing 卡死自愈：安卓 IME 中断（切键盘/联想面板点击）时 compositionend 不派发，
          *  composing 标志永远为 true → 所有检测永久冻结 → 输入的 **加粗** 永不渲染。
          *  实锤信号：composing=true 时却收到了【非拼字类】input（insertText/delete 等），
@@ -989,6 +1263,13 @@ export function attachWysiwyg(td: HTMLElement, ctx: WysiwygCtx): void {
         // 已执行删除，读不到"删前"状态）——记录光标所在行是否有字，供假行折叠置位判定
         td.addEventListener('keydown', (e) => {
                 if (!isWysiwyg(td) || st.editing) return;
+                // 焦点恢复空窗：本格已被重渲染摘除、但内核还没把焦点归还 body——按键仍派发到这个
+                // 游离 td 上（事件不经 document，render 的 document 级截留网看不到），不拦就凭空丢失
+                if (!td.isConnected && detachedKeySink.push(e)) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        return;
+                }
                 // 撤销快照（2026-10-24 Ctrl+Alt+Z）：keydown 是一切编辑的"改前"时点，每键压一次
                 // ——rebuild 会把连打合帧（三键一次 rebuild，压到终态）、programEdit 路径不经
                 // rebuild，两者都不能当压栈点；keydown 天然逐键。undo 自身键被捕获层拦截到不了
@@ -1133,6 +1414,22 @@ export function attachWysiwyg(td: HTMLElement, ctx: WysiwygCtx): void {
                                 // 光标宿主是渲染段（贴块级段后缘打字时 Chromium 会把字符插进渲染 DOM 内部，
                                 // 投影走 data-src → 字符丢失）→ 接管：按源码偏移插入
                                 const loc = locateStart(td, range0);
+                                if (st.ctx.noColorFontWrapper && loc.el && isNoWrapSegEl(loc.el) && loc.where === 'inner') {
+                                        // 任务10 边界4：块尾输入——空格跳出块、非空格留在块内
+                                        e.preventDefault();
+                                        const s = parseInt(loc.el.dataset.s ?? '0', 10);
+                                        const eS = parseInt(loc.el.dataset.e ?? '0', 10);
+                                        const contentLen = eS - s - segPrefix(loc.el) - segSuffix(loc.el);
+                                        if (loc.innerF >= contentLen && /^\s$/.test(ie.data)) {
+                                                programEdit(td, st, eS, eS, ie.data);
+                                        } else {
+                                                // 问题7：嵌套 HTML（颜色+加粗共存）下渲染文字偏移≠源码偏移
+                                                const inner = segContentSourceOffset(loc.el, range0.startContainer, range0.startOffset);
+                                                const off = s + Math.min(inner, eS - parseInt(loc.el.dataset.suffix ?? '0', 10));
+                                                programEdit(td, st, off, off, ie.data);
+                                        }
+                                        return;
+                                }
                                 if (loc.el && loc.el.dataset.view === 'render' && loc.kind !== 'text') {
                                         e.preventDefault();
                                         const s = parseInt(loc.el.dataset.s ?? '0', 10);
@@ -1164,6 +1461,52 @@ export function attachWysiwyg(td: HTMLElement, ctx: WysiwygCtx): void {
                         // 渲染段限定：text 段（view=src）后缘 Chromium 能正常删文本，不接管
                         if (window.getSelection()?.rangeCount) {
                                 const locD = locateStart(td, window.getSelection()!.getRangeAt(0));
+                                if (st.ctx.noColorFontWrapper && locD.el && isNoWrapSegEl(locD.el)) {
+                                        const sD = parseInt(locD.el.dataset.s ?? '0', 10);
+                                        const eD = parseInt(locD.el.dataset.e ?? '0', 10);
+                                        const plD = segPrefix(locD.el);
+                                        const slD = segSuffix(locD.el);
+                                        const contentLen = eD - sD - plD - slD;
+                                        const rangeD = window.getSelection()!.getRangeAt(0);
+                                        // 选区覆盖整块文字：删光内容 → 包裹同时消失
+                                        if (!rangeD.collapsed && locD.where === 'inner') {
+                                                const rr = selectionSourceRange(td);
+                                                const from = rr ? Math.max(rr.a, sD + plD) : sD + plD;
+                                                const to = rr ? Math.min(rr.b, eD - slD) : eD - slD;
+                                                if (from < to) {
+                                                        e.preventDefault();
+                                                        programEdit(td, st, from, to, '');
+                                                        return;
+                                                }
+                                        }
+                                        if (locD.where === 'inner') {
+                                                e.preventDefault();
+                                                // 问题7：渲染文字偏移→源码内容偏移（颜色+加粗等嵌套 HTML）
+                                                const inner = segContentSourceOffset(locD.el, rangeD.startContainer, rangeD.startOffset);
+                                                const innerOff = sD + Math.min(inner, eD - slD);
+                                                if (ie.inputType === 'deleteContentBackward') {
+                                                        if (locD.innerF <= 1 && contentLen > 0) {
+                                                                // 块内首字符删空：整块消失
+                                                                programEdit(td, st, sD, eD, '');
+                                                        } else {
+                                                                programEdit(td, st, Math.max(sD + plD, innerOff - 1), innerOff, '');
+                                                        }
+                                                } else {
+                                                        if (locD.innerF >= contentLen - 1 && contentLen > 0) {
+                                                                programEdit(td, st, sD, eD, '');
+                                                        } else {
+                                                                programEdit(td, st, innerOff, Math.min(eD - slD, innerOff + 1), '');
+                                                        }
+                                                }
+                                                return;
+                                        }
+                                        if (locD.where === 'front' && ie.inputType === 'deleteContentBackward' && sD > 0) {
+                                                // 任务10 边界5：块开头删 = 删块前文本，不动包裹
+                                                e.preventDefault();
+                                                programEdit(td, st, sD - 1, sD, '');
+                                                return;
+                                        }
+                                }
                                 if (locD.el && locD.el.dataset.view === 'render' && locD.kind !== 'text') {
                                         const sD = parseInt(locD.el.dataset.s ?? '0', 10);
                                         const eD = parseInt(locD.el.dataset.e ?? '0', 10);
@@ -1253,7 +1596,9 @@ export function attachWysiwyg(td: HTMLElement, ctx: WysiwygCtx): void {
                         // 兜底：漏网的字面换行（beforeinput 拦截前的直插、IME 私有路径）→ 重建归一
                         if (ie.data.includes('\n')) { scheduleRebuild(td, st); return; }
                         if (SYNTAX_INPUT_RE.test(ie.data)) {
-                                // 语法字符 → 结构可能变化
+                                // 语法字符 → 结构可能变化。先就地投影一次（内容与光标即刻进 grid / 登记），重建排到下一拍：
+                                // 这一拍之隔里宿主若恰好重渲染，未落盘编辑的接管 / 光标恢复拿到的就是最新状态，不会差一个字
+                                notifyInput(td, st);
                                 scheduleRebuild(td, st);
                                 return;
                         }
@@ -1263,11 +1608,18 @@ export function attachWysiwyg(td: HTMLElement, ctx: WysiwygCtx): void {
                         const off = caretSourceOffset(td);
                         if (off == null) { scheduleRebuild(td, st); return; }
                         const seg = segAtOffset(td, off);
-                        if (!seg) { scheduleRebuild(td, st); return; }
+                        if (!seg) {
+                                // 光标越过了段的旧边界（段尾刚打进来一个字，data-e 还没更新）：同上，先投影再重建
+                                notifyInput(td, st);
+                                scheduleRebuild(td, st);
+                                return;
+                        }
                         const s = parseInt(seg.dataset.s ?? '0', 10);
                         const e2 = parseInt(seg.dataset.e ?? '0', 10);
                         if (off <= s || off >= e2) scheduleRebuild(td, st);
                         // 光标在段内容区内（s < off < e）：DOM 即最新源码，投影无损失，无需重建
+                        // 问题1：无论是否重建都通知宿主落盘（每打一个字符存一次）
+                        notifyInput(td, st);
                         return;
                 }
                 if (ie.inputType === 'historyUndo' || ie.inputType === 'historyRedo') {
@@ -1500,7 +1852,7 @@ function onSelectionChange(td: HTMLElement, st: TdState): void {
         st.lastSrcSeg = cur.dataset.view === 'src' ? cur : null;
 
         // 进入渲染段 → 切源码（判定见 shouldReveal）；未进入但贴邻 → 贴邻揭示（不动光标）
-        if (shouldReveal(loc)) {
+        if (shouldReveal(loc, st.ctx)) {
                 revealSeg(td, st, cur, loc);
         } else {
                 hugReveal(td, st, adj);
@@ -1514,8 +1866,9 @@ function onSelectionChange(td: HTMLElement, st: TdState): void {
  *  - void 图片/实体没有内部，贴边即进（需求三）
  *  - 非渲染段/文本段不在此列；光标贴段外侧边缘（front/back）的【不进块】揭示走
  *    hugReveal（2026-11-05 用户令：贴块自动源码——只切状态不动光标） */
-function shouldReveal(loc: LocateResult): boolean {
+function shouldReveal(loc: LocateResult, ctx?: WysiwygCtx): boolean {
         if (!loc.el || loc.kind === 'text') return false;
+        if (ctx?.noColorFontWrapper && isNoWrapSegEl(loc.el)) return false;
         if (loc.el.dataset.view === 'src') return false;
         if (loc.kind === 'void-img' || loc.kind === 'void-entity') return true;
         return loc.where === 'inner';
@@ -1564,7 +1917,8 @@ function caretNeighborSegs(td: HTMLElement, range: Range): HTMLElement[] {
  *  图片段滞留源码态、L 形拖柄消失的根因） */
 function hugReveal(td: HTMLElement, st: TdState, segs: HTMLElement[]): void {
         for (const el of segs) {
-                if (el.dataset.view === 'render' && el.dataset.kind !== 'text') {
+                if (el.dataset.view === 'render' && el.dataset.kind !== 'text'
+                        && !(st.ctx.noColorFontWrapper && isNoWrapSegEl(el))) {
                         setSegSource(el, el.dataset.src ?? '');
                         st.hugged.add(el);
                 }
@@ -1600,11 +1954,17 @@ function revealSeg(td: HTMLElement, st: TdState, el: HTMLElement, loc: LocateRes
         else {
                 const prefix = segPrefix(el);
                 const contentLen = Math.max(0, raw.length - prefix - segSuffix(el));
+                // 问题7.2：嵌套 HTML 段（非无包裹格式段）的渲染文字偏移 ≠ 源码偏移，
+                // 切源码时同样需要标签补偿；否则光标落点比点击位置靠前。
+                // 行内代码段（反引号包裹）内容按字面文本计，不跳标签。
+                const inner = raw.includes('<') && !raw.startsWith('`')
+                        ? renderOffToContentSourceOff(raw.slice(prefix, Math.max(prefix, raw.length - segSuffix(el))), loc.innerF)
+                        : loc.innerF;
                 // 端点语义：点内容最右端 → 真正的末尾（越过闭标记，如 *这是斜体|* 之外的 *|）；
                 // 点内容最左端 → 真正的开头（前标记之前）。中间位置保持 prefix 补偿映射
                 if (loc.innerF <= 0) target = s + prefix;
                 else if (loc.innerF >= contentLen) target = e;
-                else target = s + prefix + loc.innerF;
+                else target = s + prefix + inner;
         }
         setSegSource(el, raw);
         st.lastSrcSeg = el;
@@ -1624,7 +1984,8 @@ function revealSegmentsInRange(td: HTMLElement, st: TdState, range: Range): void
                 const e = parseInt(el.dataset.e ?? '0', 10);
                 if (e <= lo || s >= hi) continue; // 不相交
                 const kind = el.dataset.kind as SegKind;
-                if (el.dataset.view !== 'src' && kind !== 'text') {
+                if (el.dataset.view !== 'src' && kind !== 'text'
+                        && !(st.ctx.noColorFontWrapper && isNoWrapSegEl(el))) {
                         setSegSource(el, el.dataset.src ?? '');
                         touched = true;
                 }
@@ -1790,6 +2151,13 @@ function settleCaretAfterEdit(td: HTMLElement, st: TdState, caretAt: number | nu
         const sel = window.getSelection();
         if (!sel || !sel.rangeCount) return;
         const loc = locateStart(td, sel.getRangeAt(0));
+        // 问题7：无包裹模式下，颜色/字号/加粗等格式段打字后必须保持渲染态。
+        // 原来的块内留存逻辑在下面的 setSegSource 会把段切源码——这是"点进去不出源码、
+        // 一改字就出源码"的根因；必须在任何揭示逻辑之前拦截。
+        if (st.ctx.noColorFontWrapper && loc.el && isNoWrapSegEl(loc.el)) {
+                st.lastSrcSeg = null;
+                return;
+        }
         if (loc.el && loc.el.dataset.view === 'render' && loc.kind !== 'text' && caretAt != null) {
                 const s2 = parseInt(loc.el.dataset.s ?? '0', 10);
                 const e2 = parseInt(loc.el.dataset.e ?? '0', 10);
@@ -1803,7 +2171,10 @@ function settleCaretAfterEdit(td: HTMLElement, st: TdState, caretAt: number | nu
                         return;
                 }
         }
-        if (shouldReveal(loc)) {
+        if (st.ctx.noColorFontWrapper && loc.el && isNoWrapSegEl(loc.el)) {
+                // 任务10：颜色/字号块永远保持渲染态（块内留存也不揭示包裹）
+                st.lastSrcSeg = null;
+        } else if (shouldReveal(loc, st.ctx)) {
                 revealSeg(td, st, loc.el!, loc);
         } else {
                 st.lastSrcSeg = loc.el && loc.el.dataset.view === 'src' ? loc.el : null;
@@ -1832,11 +2203,15 @@ function scheduleRebuild(td: HTMLElement, st: TdState, trustSnapshot = true, car
         st.queuedCaret = snap;
         window.setTimeout(() => {
                 rebuildQueued = false;
-                if (!isWysiwyg(td)) return;
+                // 格已被重渲染摘除：没有可重建的东西，更不能再去动文档选区（新格的光标刚放好）
+                if (!isWysiwyg(td) || !td.isConnected) return;
                 // 安卓 IME 连续输入：compositionend 排队的重建执行时下一个 composition 可能已开始，
                 // 此时重写 DOM 会摧毁拼字会话（光标乱跳/文本错乱）——放弃本次，compositionend 会再排
                 if (st.composing) return;
                 rebuild(td, st, st.queuedCaret);
+                // 问题1：重建完成（字符已进段源码）后通知宿主落盘——语法字符/删除/Enter 等
+                // 走重建路径的输入同样"每打一个字符存一次"
+                notifyInput(td, st);
         }, 0);
 }
 
@@ -1950,6 +2325,60 @@ function programEdit(td: HTMLElement, st: TdState, delFrom: number | null, delTo
                 settleCaretAfterEdit(td, st, caret);
         } finally {
                 st.editing = false;
+        }
+        // 问题1：程序化编辑（粘贴/接管/undo 恢复等）同样立即通知落盘
+        notifyInput(td, st);
+}
+
+/** 焦点恢复空窗的按键截留口（render.ts 加载时接上；默认不截留）。
+ *  场景：本格已被重渲染摘除，但内核尚未把焦点归还 body（Chromium 的焦点修正延迟到下一次渲染时机）
+ *  ——此时按键仍派发到这个游离 td 上（事件路径不含 document，document 级截留网看不到），会直接丢失。
+ *  返回 true = 已截留（调用方须 preventDefault + stopPropagation） */
+export const detachedKeySink: { push: (e: KeyboardEvent) => boolean } = { push: () => false };
+
+/** 焦点恢复空窗的按键补发（render.installFocusNet 截留的键，焦点回到格子后逐个补上）。
+ *  走 programEdit（投影 → 改源码 → 重建 → 光标落位）：不依赖 beforeinput 接管链的快照时序，
+ *  每键独立成步；任一环失效（格已不是编辑态 / 选区不在格内）即停，不硬补。 */
+export function replayKeys(td: HTMLElement, keys: string[]): void {
+        const st = tdStates.get(td);
+        if (!st || !isWysiwyg(td)) return;
+        for (const key of keys) {
+                if (!isWysiwyg(td) || st.editing || st.composing) break;
+                if (key.length === 1) {
+                        programEdit(td, st, null, null, key);
+                        continue;
+                }
+                const sel = window.getSelection();
+                const r = sel && sel.rangeCount ? sel.getRangeAt(0) : null;
+                if (!r || !td.contains(r.startContainer)) break;
+                if (!r.collapsed) {
+                        const rr = selectionSourceRange(td);
+                        if (rr) programEdit(td, st, rr.a, rr.b, '');
+                        continue;
+                }
+                if (key === 'Enter') {
+                        const off = caretSourceOffset(td);
+                        if (off != null) programEdit(td, st, off, off, '<br>');
+                        continue;
+                }
+                if (key !== 'Backspace' && key !== 'Delete') continue;
+                // 退格/删除：按内核原生路径走（文字节点里就地删 1 字 + input 事件 → 走既有的
+                // 删除/折叠/贴邻揭示逻辑）；光标不在文字节点里（段边界等）则不补，保持原行为
+                if (r.startContainer.nodeType !== Node.TEXT_NODE) continue;
+                const t = r.startContainer as Text;
+                const at = r.startOffset;
+                if (key === 'Backspace' ? at <= 0 : at >= t.length) continue;
+                const cut = key === 'Backspace' ? at - 1 : at;
+                t.deleteData(cut, 1);
+                const nr = document.createRange();
+                nr.setStart(t, cut);
+                nr.collapse(true);
+                sel!.removeAllRanges();
+                sel!.addRange(nr);
+                const inputType = key === 'Backspace' ? 'deleteContentBackward' : 'deleteContentForward';
+                td.dispatchEvent(typeof InputEvent === 'function'
+                        ? new InputEvent('input', { inputType, bubbles: true })
+                        : Object.assign(new Event('input', { bubbles: true }), { inputType }));
         }
 }
 
