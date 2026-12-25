@@ -40,12 +40,20 @@ import {
         placeCaretAtSourceOffset,
         setRangeAtSourceOffsets,
         replayKeys,
+        insertCommittedText,
         detachedKeySink,
         resyncCellFromSource,
         selectionSourceRange,
         arrowIntoSegTail,
+        isComposingWithin,
+        isStrictComposingWithin,
+        isTypingActiveWithin,
+        getDeferDelayMs,
         isWysiwyg,
-        isComposingCell,
+        isImeBusyCell,
+        stashUndoForRebuild,
+        hashSource,
+        htmlToSourcePiece,
         type WysiwygCtx,
 } from './wysiwyg';
 import {
@@ -327,18 +335,154 @@ const hostInstances = new WeakMap<HTMLElement, HostInstance>();
 const CLEAN_SKIP_MS = 1000;
 const sameSource = (a: string, b: string): boolean => a === b || normSourceForRestore(a) === normSourceForRestore(b);
 
+/** 判断元素是否是内部临时输入法承接元素（.vt-ime-sink） */
+export function isImeSinkElement(el: Element | null | undefined): boolean {
+        return !!el && !!el.classList?.contains('vt-ime-sink');
+}
+
+/** 连续输入节流落盘是否应因 IME 拼字或拼字刚结束的保护窗口而延后 */
+export function shouldDeferInputCommit(isComposing: boolean, inGrace: boolean): boolean {
+        return isComposing || inGrace;
+}
+
+/** 焦点仍在本表可编辑单元格（或内部 imeSink）内时，是否挂起定时 replaceRange 自动落盘。
+ *  真机日志实锤：Windows 搜狗输入法在 Electron 124 中拼字全程不派发 keydown / composition* 事件，
+ *  任何定时 replaceRange 都会重建表格 DOM 并把焦点丢到 BODY 约 100ms，吞掉开头字母甚至整词。
+ *  期间每个字符仍实时投影到内存 grid（pendingDirty=true），改在离表/切视图/隐藏/手动保存/工具栏操作时落盘。 */
+export function shouldHoldAutoSaveWhileEditing(opts: {
+        force: boolean;
+        focusInEditableCell: boolean;
+        focusInImeSink: boolean;
+}): boolean {
+        if (opts.force) return false;
+        return opts.focusInEditableCell || opts.focusInImeSink;
+}
+
+/** 判断焦点是否已被用户主动移离本表（供 tryInitialFocus 使用）。
+ *  核心修复：临时 .vt-ime-sink 是插件自己的输入法承接元素，绝不能判定为“用户移走了焦点”，
+ *  否则保存重建期间只要首键落入 imeSink 就会死锁：焦点永久困在不可见 2x2 div、光标消失且浮窗残留。 */
+export function shouldTreatAsUserMovedFocusAway(opts: {
+        holder: HTMLElement | null;
+        table: HTMLElement;
+        isStealLike: boolean;
+        isImeSink: boolean;
+        msSinceOutsidePointer: number;
+}): boolean {
+        if (!opts.holder || !opts.holder.isConnected) return false;
+        if (opts.table.contains(opts.holder)) return false;
+        if (opts.isImeSink) return false;
+        if (opts.holder.closest('.vt-bar, .vt-bottom-bar, .vt-c-strip, .vt-a-strip')) return false;
+        if (!opts.isStealLike) return true;
+        return opts.msSinceOutsidePointer < 2000;
+}
+
+/** D2 劫持分支 100ms 后焦点仍未归位、即将退出 wysiwyg 回显示态时，是否应同步收起浮窗与编辑态 */
+export function shouldHideToolbarOnD2Timeout(opts: {
+        tableConnected: boolean;
+        focusInTable: boolean;
+        focusInImeSink: boolean;
+        hasSelection: boolean;
+        popupOpen: boolean;
+        uiClick: boolean;
+        restorePending: boolean;
+}): boolean {
+        return opts.tableConnected
+                && !opts.focusInTable
+                && !opts.focusInImeSink
+                && !opts.hasSelection
+                && !opts.popupOpen
+                && !opts.uiClick
+                && !opts.restorePending;
+}
+
 /** 焦点恢复空窗的按键截留（兜底）：宿主换了新容器等情况下重建不可避免，从旧 td 被摘除到新 td
  *  获得焦点之间 document.activeElement 是 body，这期间的 keydown 会被直接吞掉。
  *  窗口内把可编辑按键先截下来，焦点放回后补发（wysiwyg.replayKeys）。指针一点到别处即作废。 */
 let focusRestoreArmed = false;
 let focusRestoreArmTimer: number | null = null;
 const pendingKeys: string[] = [];
+/** 输入法承接元素：空窗里只接一次合成。合成进行中不搬（等它收尾），焦点回到编辑格时原子搬入 */
+let imeSink: HTMLDivElement | null = null;
+let imeSinkComposing = false;
+let imeSinkSafetyTimer: number | null = null;
+let pendingImeTransfer: { run: (text: string) => void; timer: number } | null = null;
+const IME_SINK_SAFETY_MS = 5000;
+
+const clearPendingImeTransfer = () => {
+        if (pendingImeTransfer) {
+                window.clearTimeout(pendingImeTransfer.timer);
+                pendingImeTransfer = null;
+        }
+};
+const clearImeSinkSafetyTimer = () => {
+        if (imeSinkSafetyTimer !== null) {
+                window.clearTimeout(imeSinkSafetyTimer);
+                imeSinkSafetyTimer = null;
+        }
+};
+const removeImeSink = () => {
+        clearImeSinkSafetyTimer();
+        imeSinkComposing = false;
+        if (imeSink) {
+                const sink = imeSink;
+                imeSink = null;
+                sink.textContent = '';
+                sink.remove();
+        }
+};
+const armImeSinkSafetyTimer = () => {
+        clearImeSinkSafetyTimer();
+        imeSinkSafetyTimer = window.setTimeout(() => {
+                imeSinkSafetyTimer = null;
+                imeSinkComposing = false;
+                if (pendingImeTransfer) {
+                        const text = imeSink?.textContent ?? '';
+                        const transfer = pendingImeTransfer;
+                        clearPendingImeTransfer();
+                        removeImeSink();
+                        transfer.run(text);
+                } else if (!focusRestoreArmed) {
+                        removeImeSink();
+                }
+        }, IME_SINK_SAFETY_MS);
+};
+const setPendingImeTransfer = (run: (text: string) => void) => {
+        clearPendingImeTransfer();
+        const timer = window.setTimeout(() => {
+                if (!pendingImeTransfer) return;
+                const text = imeSink?.textContent ?? '';
+                const transfer = pendingImeTransfer;
+                clearPendingImeTransfer();
+                removeImeSink();
+                transfer.run(text);
+        }, IME_SINK_SAFETY_MS);
+        pendingImeTransfer = { run, timer };
+};
+
+const refreshPendingImeTransferTimer = () => {
+        if (!pendingImeTransfer) return;
+        window.clearTimeout(pendingImeTransfer.timer);
+        pendingImeTransfer.timer = window.setTimeout(() => {
+                if (!pendingImeTransfer) return;
+                const text = imeSink?.textContent ?? '';
+                const transfer = pendingImeTransfer;
+                clearPendingImeTransfer();
+                removeImeSink();
+                transfer.run(text);
+        }, IME_SINK_SAFETY_MS);
+};
+
 const disarmFocusRestore = () => {
         focusRestoreArmed = false;
         pendingKeys.length = 0;
         if (focusRestoreArmTimer !== null) {
                 window.clearTimeout(focusRestoreArmTimer);
                 focusRestoreArmTimer = null;
+        }
+        // 不得把焦点永久遗留在不可见的 .vt-ime-sink 中：没有进行中的合成或交接任务时立即清理
+        if (imeSink && !imeSinkComposing && !pendingImeTransfer) {
+                if (document.activeElement === imeSink) removeImeSink();
+                else drainImeSink();
         }
 };
 const armFocusRestore = () => {
@@ -361,24 +505,108 @@ const installFocusNet = () => {
         focusNetInstalled = true;
         document.addEventListener('keydown', (e) => {
                 if (document.activeElement !== document.body) return; // 焦点在别处：不是空窗
+                // 2026-12-20 用户线索「刚保存完迅速开打下一串，开头被吞」（Windows 中文输入）：
+                // 保存重建的空窗里，普通按键有下面的截留补发保护；输入法合成的首键（Process / 229）
+                // 不截也没法「补发」——直接被吞。给它一个承接用的可编辑元素接住这次合成，
+                // 焦点回到格子后把承接到的文字搬进去（见 flushPendingKeys / pendingImeTransfer）
+                if (focusRestoreArmed && (e.key === 'Process' || compatKeyCode(e) === 229)) { focusImeSink(); return; }
                 if (netCapture(e)) {
                         e.preventDefault();
                         e.stopPropagation();
                 }
         }, true);
-        // 焦点还挂在已被摘除的旧 td 上（内核延迟归还 body）：keydown 只到得了 td 自己，从那里接进来
-        detachedKeySink.push = netCapture;
+        // 焦点还挂在已被摘除的旧 td 上（内核延迟归还 body）：keydown 只到得了 td 自己，从那里接进来；
+        // 若此刻是输入法首键（Process / 229），同样转入 imeSink 避免首字母直接丢失
+        detachedKeySink.push = (e: KeyboardEvent): boolean => {
+                if (focusRestoreArmed && (e.key === 'Process' || compatKeyCode(e) === 229)) {
+                        focusImeSink();
+                        return false;
+                }
+                return netCapture(e);
+        };
         document.addEventListener('pointerdown', () => {
+                clearPendingImeTransfer();
                 if (focusRestoreArmed) disarmFocusRestore();
+                if (imeSink && document.activeElement === imeSink) removeImeSink();
         }, true);
 };
-/** 焦点已放回格子：把空窗里截留的按键补发进去（见 installFocusNet） */
+const drainImeSink = (targetTd?: HTMLElement) => {
+        if (!imeSink || imeSinkComposing || document.activeElement === imeSink) return;
+        const text = imeSink.textContent ?? '';
+        const td = targetTd ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+        removeImeSink();
+        if (text && td && td.instanceOf(HTMLElement) && td.tagName === 'TD' && isWysiwyg(td)) {
+                if (!insertCommittedText(td, text)) replayKeys(td, [...text]);
+        }
+};
+const focusImeSink = () => {
+        const existing = imeSink && imeSink.isConnected ? imeSink : null;
+        if (!existing) {
+                imeSink = document.body.createDiv({ cls: 'vt-ime-sink', attr: { contenteditable: 'true' } });
+                imeSink.addEventListener('compositionstart', () => {
+                        imeSinkComposing = true;
+                        armImeSinkSafetyTimer();
+                        refreshPendingImeTransferTimer();
+                });
+                imeSink.addEventListener('compositionupdate', () => {
+                        armImeSinkSafetyTimer();
+                        refreshPendingImeTransferTimer();
+                });
+                imeSink.addEventListener('compositionend', (e) => {
+                        imeSinkComposing = false;
+                        clearImeSinkSafetyTimer();
+                        const text = imeSink?.textContent || e.data || '';
+                        if (pendingImeTransfer) {
+                                const transfer = pendingImeTransfer;
+                                clearPendingImeTransfer();
+                                removeImeSink();
+                                transfer.run(text);
+                                return;
+                        }
+                        if (focusRestoreArmed) {
+                                // 重建尚未到达 tryInitialFocus：保留文字在 sink 内，等新格就绪立即搬入；
+                                // 同时挂安全定时器，防止永无新格时焦点滞留
+                                armImeSinkSafetyTimer();
+                                return;
+                        }
+                        drainImeSink();
+                        if (imeSink) removeImeSink();
+                });
+                imeSink.addEventListener('input', () => {
+                        if (!imeSinkComposing && document.activeElement !== imeSink) drainImeSink();
+                });
+        } else if (!imeSinkComposing && !existing.textContent) {
+                // 仅在无进行中合成且无待搬运文本时才清空，避免二次 Process 键擦掉前几个字母
+                existing.textContent = '';
+        }
+        if (document.activeElement !== imeSink) imeSink?.focus();
+};
+
+/** 焦点已放回格子：把空窗里截留的按键补发进去（见 installFocusNet），再搬入输入法承接到的文字 */
 const flushPendingKeys = (td: HTMLElement) => {
-        if (!focusRestoreArmed && !pendingKeys.length) return;
+        if (!focusRestoreArmed && !pendingKeys.length && !imeSink) return;
         const keys = pendingKeys.splice(0, pendingKeys.length);
+        clearPendingImeTransfer();
         disarmFocusRestore();
         if (keys.length) replayKeys(td, keys);
+        drainImeSink(td);
 };
+
+/** 2026-12-14「换行等操作后退出编辑状态」：焦点进了格子但文字选区没落进去（被复位到表格外层
+ *  容器上）→ 浏览器认为无处可插，之后的键入被静默吞掉，表象就是「退出了编辑状态」。
+ *  首次点击进入、写回重建后恢复焦点都会出现（实测桌面环境必现，不止换行一种操作）。
+ *  下一帧复核：焦点仍在本格且选区不在格内 → 重放一次光标放置；
+ *  选区已在格内（用户已点选好位置）→ 不动，绝不覆盖用户的光标；
+ *  IME 拼字中不动（避免 removeAllRanges 打断正在进行的拼音合成） */
+function reassertCaretNextFrame(td: HTMLElement, place: () => void): void {
+        window.requestAnimationFrame(() => {
+                if (!td.isConnected || document.activeElement !== td) return;
+                if (isImeBusyCell(td)) return;
+                const sel = window.getSelection();
+                if (sel && sel.rangeCount && td.contains(sel.getRangeAt(0).startContainer)) return;
+                place();
+        });
+}
 
 /** 被动重渲染焦点回退登记（2026-10-30 场景8）：td focus 时登记；被 CM/内核挪走焦点后
  *  重渲染（reviveRC 记不到）时回退恢复。真离表（blur 正常收尾/表外 pointerdown）清除/拦截 */
@@ -388,11 +616,12 @@ let lastTableFocus: { host: HTMLElement; r: number; c: number; at: number; off: 
 let lastOutsidePointerAt = 0;
 
 /** 焦点落点是否"劫持形态"（CM/内核挪移焦点，非用户离表意图）——blur 收尾判定用：
- *  无落点/body，或落在本表之外的编辑器内部（cm-content/cm-editor 等）。
+ *  无落点/body、内部 .vt-ime-sink，或落在本表之外的编辑器内部（cm-content/cm-editor 等）。
  *  本表内元素、浮窗/菜单/弹窗/侧栏按钮等真实目的地都返回 false（走正常收尾） */
 function isStealLikeFocus(dest: HTMLElement | null, tableHost: HTMLElement): boolean {
         // 浮窗 C/A 弹出条存续期间，焦点进色号输入框/字号滑条是工具条交互，不是离表
         if (document.body.dataset.vtPopupOpen === '1' && dest?.closest?.('.vt-c-strip, .vt-a-strip')) return false;
+        if (isImeSinkElement(dest)) return true;
         if (!dest || dest === document.body) return true;
         if (tableHost.contains(dest)) return false;
         return !!dest.closest?.('.cm-editor');
@@ -552,8 +781,21 @@ export function renderBlock(
         {
                 const inst = hostInstances.get(el);
                 // ① 自己刚写回的内容引起的重渲染：源码一致、实例仍在 → 沿用，不重建
-                if (inst?.clean && Date.now() - inst.clean.at < CLEAN_SKIP_MS && el.isConnected && inst.live()
+                // 2026-12-21 用户报「下一串拼音打到一半，开头几个字母被吞、后面的还在预览区」：
+                // 宿主自己重跑处理器（自动保存等）时若已过沿用窗口，下面会「按内存最新内容重建」——
+                // 拼字中的拼音字母此刻已在内存里，重建会摘掉正在拼字的格子、打断合成。拼字期间一律沿用
+                const composingNow = !!inst && isComposingWithin(el);
+                if (inst?.clean && (Date.now() - inst.clean.at < CLEAN_SKIP_MS || composingNow) && el.isConnected && inst.live()
                         && sameSource(inst.clean.source, source)) {
+                        pendingFocusRestore = null; // 没有重建，焦点从未离开
+                        disarmFocusRestore();
+                        inst.refresh();
+                        return;
+                }
+                // 拼字进行中（输入法合成未结束）：宿主此刻重跑处理器一律沿用不重建——
+                // 下面「按内存最新内容重建」会把拼到一半的拼音当正式内容固化、打断合成
+                //（2026-12-22 用户换输入法对照实锤：微软拼音下丢的字母被直接固化进格、其余仍在预览）
+                if (composingNow && inst && el.isConnected && inst.live()) {
                         pendingFocusRestore = null; // 没有重建，焦点从未离开
                         disarmFocusRestore();
                         inst.refresh();
@@ -697,6 +939,8 @@ export function renderBlock(
         }
 
         const table = wrap.createEl('table', { cls: 'vt' });
+        // 表源码指纹：落盘重建后「跨重建的撤销栈」据此认领是同一张表（见 wysiwyg.stashUndoForRebuild）
+        table.dataset.vtSrcKey = hashSource(source);
         const tbody = table.createEl('tbody');
         const hsBar = el.createDiv({ cls: 'vt-hs-bar' });
         hsBar.style.display = `none`;
@@ -816,8 +1060,8 @@ export function renderBlock(
          *  blur 已把编辑投影进 grid/pendingDirty，这里必须无条件落盘，否则内容只存在即将
          *  销毁的实例内存里（用户表现为"切阅读模式后刚才打的字没了"）。 */
         const flushCommit = () => {
-                // 问题1：还挂着待落盘的逐字输入 → 立刻写，不等停顿节流窗口
-                flushInputCommit();
+                // 问题1：还挂着待落盘的逐字输入 → 立刻写，不等停顿节流窗口 / 连续拼字保护窗口
+                flushInputCommit(true);
                 if (table.isConnected) {
                         projectActiveCellNow(); // 兜底：焦点仍在本表时再投影一次
                         flushActiveCell(); // 焦点仍在本表（容器隐藏但元素可聚焦）→ 先同步内容
@@ -867,6 +1111,14 @@ export function renderBlock(
                         };
                 }
                 const out = serialize(data);
+                // 落盘重建会清掉本格的撤销栈（2026-12-16「撤销命令无效」）：提交前转存，新格撤销时认领接回。
+                // 只在焦点仍在本格时转存（blur 收尾的提交没有可撤销的编辑语境）
+                {
+                        const tdEl = cellMap[focusedR]?.[focusedC];
+                        if (tdEl && tdEl.isConnected && document.activeElement === tdEl) {
+                                stashUndoForRebuild(tdEl, hashSource(out), focusedR, focusedC);
+                        }
+                }
                 lastCommittedSource = out; // 单一落盘漏斗：逐字提交据此去重
                 onCommit(out);
         };
@@ -909,17 +1161,47 @@ export function renderBlock(
         const INPUT_COMMIT_MAX_WAIT_MS = 1000;
         let inputCommitTimer: number | null = null;
         let inputCommitFirstAt = 0;
-        const flushInputCommit = () => {
+        const isFocusedInEditableCell = (): boolean => {
+                const ae = document.activeElement;
+                if (!(ae instanceof HTMLElement) || !table.contains(ae)) return false;
+                const td = ae.matches('td') ? ae : ae.closest('td');
+                if (!td) return false;
+                return isWysiwyg(td) || ae.getAttribute?.('contenteditable') === 'true' || ae.isContentEditable === true;
+        };
+        const flushInputCommit = (force = false) => {
                 if (inputCommitTimer != null) {
                         window.clearTimeout(inputCommitTimer);
                         inputCommitTimer = null;
                 }
+                if (!table.isConnected) {
+                        inputCommitFirstAt = 0;
+                        return;
+                }
+                const inComp = !!(imeSink && imeSinkComposing) || isStrictComposingWithin(table);
+                const focusInEditableCell = isFocusedInEditableCell();
+                const focusInImeSink = isImeSinkElement(document.activeElement);
+                // 搜狗在 Windows Electron 中拼字期间无任何 keydown/composition* 事件，
+                // 只要焦点还在单元格内就不做定时 replaceRange（否则 Obsidian 必重建表格并丢焦到 BODY ~100ms）。
+                if (shouldHoldAutoSaveWhileEditing({ force, focusInEditableCell, focusInImeSink })) {
+                        projectActiveCellNow();
+                        inputCommitFirstAt = 0;
+                        return;
+                }
+                // IME 拼字中（或非强制落盘且整表尚处 IME 按键 Process/229 / 连续打字活跃期）：
+                // commit 的整块重渲染/replaceRange 可能会让 Obsidian 换新容器并摧毁下一串拼音会话
+                // （搜狗丢开头 1-3 字母 / 微软拼音固化首字母）。期间每个字符仍实时投影进内存 grid，
+                // 等用户真正停顿后（或失焦/切视图/隐藏页面强制落盘）再写回文件。
+                const typingActive = inComp || isTypingActiveWithin(table);
+                if (inComp || (!force && shouldDeferInputCommit(false, typingActive))) {
+                        projectActiveCellNow();
+                        const delay = getDeferDelayMs(table, INPUT_COMMIT_IDLE_MS);
+                        inputCommitTimer = window.setTimeout(() => {
+                                inputCommitTimer = null;
+                                flushInputCommit(false);
+                        }, delay);
+                        return;
+                }
                 inputCommitFirstAt = 0;
-                if (!table.isConnected) return;
-                // IME 拼字中：commit 的整块重渲染会摧毁拼字会话（光标乱跳/文本错乱）——
-                // 本次跳过；compositionend 后的 rebuild 会再排一次
-                const ae = document.activeElement;
-                if (ae instanceof HTMLElement && ae.matches('td') && isComposingCell(ae)) return;
                 projectActiveCellNow();
                 const next = serialize(data);
                 if (next === lastCommittedSource) {
@@ -931,18 +1213,31 @@ export function renderBlock(
                 // 同一 el 上直接沿用本实例、不重建——不摘焦点、不卡顿。
                 // 万一宿主换了新容器仍要重建：commit(true) 的恢复请求 + 提交出口武装的按键截留兜底
                 markClean(next);
-                commit(true); // commit 内部会更新 lastCommittedSource
+                commit(true);
         };
         const queueInputCommit = () => {
                 projectActiveCellNow(); // 每字符：先进内存 grid（不重渲染）
+                const inComp = !!(imeSink && imeSinkComposing) || isStrictComposingWithin(table);
+                const focusInEditableCell = isFocusedInEditableCell();
+                const focusInImeSink = isImeSinkElement(document.activeElement);
+                if (shouldHoldAutoSaveWhileEditing({ force: false, focusInEditableCell, focusInImeSink })) {
+                        if (inputCommitTimer != null) {
+                                window.clearTimeout(inputCommitTimer);
+                                inputCommitTimer = null;
+                        }
+                        inputCommitFirstAt = 0;
+                        return;
+                }
                 const now = Date.now();
                 if (inputCommitFirstAt === 0) inputCommitFirstAt = now;
-                if (now - inputCommitFirstAt >= INPUT_COMMIT_MAX_WAIT_MS) { flushInputCommit(); return; } // 连打最长等待
+                const defer = shouldDeferInputCommit(inComp, isTypingActiveWithin(table));
+                if (!defer && now - inputCommitFirstAt >= INPUT_COMMIT_MAX_WAIT_MS) { flushInputCommit(false); return; } // 非打字活跃路径（如滑条）保留最长等待
                 if (inputCommitTimer != null) window.clearTimeout(inputCommitTimer);
+                const delay = defer ? getDeferDelayMs(table, INPUT_COMMIT_IDLE_MS) : INPUT_COMMIT_IDLE_MS;
                 inputCommitTimer = window.setTimeout(() => {
                         inputCommitTimer = null;
-                        flushInputCommit();
-                }, INPUT_COMMIT_IDLE_MS);
+                        flushInputCommit(false);
+                }, delay);
         };
 
         /** 结构操作后设置聚焦恢复目标：坐标平移 (dr,dc)；resetCaret 时光标落格首（内容已变的格） */
@@ -1070,8 +1365,14 @@ export function renderBlock(
                 // 焦点稳定后（下一帧）重设选区，caret 才真正落位；桌面主路径不变
                 if (Platform.isIosApp) {
                         window.requestAnimationFrame(() => {
-                                if (td.isConnected && document.activeElement === td) place();
+                                if (td.isConnected && document.activeElement === td && !isImeBusyCell(td)) place();
                         });
+                } else {
+                        // 2026-12-14 用户报「换行等操作后退出表格编辑状态」：桌面/安卓同样存在上面这种
+                        // 选区被复位的现象（实测：首次进入、写回重建后恢复焦点时，焦点进了格子但选区
+                        // 被冲到表格外层容器上）→ 浏览器认为无处可插，之后的键入被静默吞掉，表象就是
+                        // 「退出了编辑状态」（不止换行，凡触发重建+恢复焦点的操作都会）。见 reassertCaretNextFrame
+                        reassertCaretNextFrame(td, place);
                 }
                 return true;
         };
@@ -1373,6 +1674,16 @@ export function renderBlock(
                         flushActiveCell();
                         const before = serialize(data);
                         apply();
+                        // 2026-12-20 用户报「排序后内容同化而不是换位」+ 用户定位「光标所在格没换成功、被某种覆盖回去」：
+                        // 排序只改了数据，焦点格仍在编辑态显示排序前的旧内容——提交链里再投影一次焦点格，
+                        // 就把本格的排序结果盖回旧内容（列里出现重复、缺一个）。先把编辑格的显示同步成新数据
+                        const act0 = document.activeElement;
+                        if (act0 && act0.instanceOf(HTMLElement) && act0.tagName === 'TD' && isWysiwyg(act0) && table.contains(act0)) {
+                                const rr0 = parseInt(act0.dataset.vtR ?? '-1', 10);
+                                const cc0 = parseInt(act0.dataset.vtC ?? '-1', 10);
+                                const cd0 = grid[rr0]?.[cc0];
+                                if (cd0 && projectSource(act0) !== cd0.t) resyncCellFromSource(act0, cd0.t);
+                        }
                         const after = serialize(data);
                         if (after === before) { // 排序无实际变化：不提交，选区维持
                                 if (allDone) clearSelection(); // 同时作废 pendingSelectionRestore
@@ -1466,12 +1777,38 @@ export function renderBlock(
                 pardonRibbon = !!(t && !el.contains(t) && t.closest?.('.workspace-ribbon')); // 侧栏按钮列赦免（选区保住，后续命令可用）
                 if (!t || el.contains(t)
                         || t.closest?.('.vt-bar, .vt-bottom-bar, .vt-c-strip, .vt-a-strip, .vt-drag-grip, .vt-ghost, .vt-sort-pill, .menu, .modal, .modal-container, .suggestion-container, .workspace-ribbon, .prompt')) return;
+                // 2026-12-15 用户报「换行等操作后退出编辑状态」（多表文稿的成因）：每张表各挂一个本监听——
+                // 点的是「别的 Vtable 表格」时，其它表的监听会把模块级「表外点击时刻」刷新，导致 2 秒内
+                // 本表写回后的焦点恢复被误判为"用户刚点过表外"而放弃 → 焦点落回页面。
+                // 点在任何 Vtable 表格内都不算表外
+                if (t.closest?.('.vtable-container')) return;
                 // 登记表外点击时刻（配套模块级 revive 回退链）：表外点击引发的 widget 重建不得抢回焦点
                 lastOutsidePointerAt = Date.now();
                 clearSelection();
                 toolbar.hide();
         };
         document.addEventListener('pointerdown', onOutsidePointer, true);
+        // 连续打字期间延迟了 replaceRange 落盘：若用户未失焦直接最小化/隐藏/关闭页面，强制兜底落盘
+        const onVisibilityFlush = () => {
+                if (!el.isConnected) {
+                        document.removeEventListener('visibilitychange', onVisibilityFlush);
+                        window.removeEventListener('pagehide', onPageHideFlush);
+                        return;
+                }
+                if (document.visibilityState === 'hidden') {
+                        flushCommit();
+                }
+        };
+        const onPageHideFlush = () => {
+                if (!el.isConnected) {
+                        document.removeEventListener('visibilitychange', onVisibilityFlush);
+                        window.removeEventListener('pagehide', onPageHideFlush);
+                        return;
+                }
+                flushCommit();
+        };
+        document.addEventListener('visibilitychange', onVisibilityFlush);
+        window.addEventListener('pagehide', onPageHideFlush);
 
         // 任务3：选区模式按 Delete/Backspace → 清空所选内容（capture 抢在编辑器/浏览器之前）。
         // IME（中文输入法）激活时 keydown 常为 key='Process'/keyCode=229（真实键名缺失），
@@ -2264,7 +2601,7 @@ export function renderBlock(
          *  同一条节流落盘（停顿 300ms 落盘；一直滑不停，满 1000ms 也落一次）；"立刻落盘"= 同一条通道
          *  不等节流。先标脏：实例已脱离文档时 flushInputCommit 会直接放弃，留给布局变化钩子兜底落盘 */
         const toolbarQueueInput = () => { pendingDirty = true; queueInputCommit(); };
-        const toolbarFlushInput = () => { pendingDirty = true; flushInputCommit(); };
+        const toolbarFlushInput = () => { pendingDirty = true; flushInputCommit(true); };
         /** 弹出条因点击工具条自身而关闭后，焦点交还它引用的格子（按钮按下时保存的选区原样放回） */
         const toolbarRefocus = (r: number, c: number, sel: { a: number; b: number } | null) => {
                 focusCell(r, c, false, sel ? sel.a : null, sel ? sel.b : null);
@@ -2665,6 +3002,12 @@ export function renderBlock(
                                         const src = grid[r][c].t;
                                         enterWysiwyg(td, src, wysiwygCtx);
                                         placeCaretAtSourceOffset(td, src.length);
+                                        // 首次点击进入走的不是 focusCell（浏览器原生聚焦→本事件）：
+                                        // 这里放好的光标同样会被随后的选区复位冲掉 → 同款下一帧复核
+                                        reassertCaretNextFrame(td, () => {
+                                                if (td.dataset.vtView !== 'edit') return;
+                                                placeCaretAtSourceOffset(td, (grid[r]?.[c]?.t ?? '').length);
+                                        });
                                 }
                                 showBarFor();
                                 // 填充柄短时自愈（2026-11-17 题3）：进入编辑态后极短时间先清再补——
@@ -2754,6 +3097,15 @@ export function renderBlock(
                                                 cellNow.t = normalizeCellNewlines(html);
                                                 pendingDirty = true;
                                         }
+                                        // 2026-12-20 用户报「快速切格后迅速离开表格，浮在表格上的东西不消失」：
+                                        // 本分支为防同格点击被误判成离开而直接返回、不做收尾——用户若在半秒内
+                                        // 真的离开了表格（没有新的表内点击），就再没有人收尾。等这次点击满 500ms
+                                        // 后复核一次：期间没有新的表内点击、焦点也不在本表 → 重走一遍失焦收尾
+                                        window.setTimeout(() => {
+                                                if (Date.now() - lastTablePointerDown < 500 || !td.isConnected) return;
+                                                if (table.contains(document.activeElement)) return;
+                                                td.dispatchEvent(new FocusEvent('blur', { relatedTarget: document.activeElement }));
+                                        }, 520 - (Date.now() - lastTablePointerDown) + 30);
                                         return;
                                 }
                                 // 真离表收尾（CM 挪移走 500ms 豁免分支的 return 不会到这里）：
@@ -2792,11 +3144,13 @@ export function renderBlock(
                                         // 劫持后若焦点永不归位：延迟兜底 commit，防编辑滞留内存
                                         window.setTimeout(() => {
                                                 // 先无条件落盘：切阅读模式可能已摘除 widget，不能因此丢掉编辑
-                                                if (pendingDirty && !table.contains(document.activeElement)) {
+                                                if (pendingDirty && !table.contains(document.activeElement) && !isImeSinkElement(document.activeElement)) {
                                                         pendingDirty = false;
                                                         commitKeepingSelection();
                                                 }
                                                 if (!table.isConnected || table.contains(document.activeElement)) return;
+                                                // 焦点暂驻内部 imeSink（正在承接输入法合成）：不得退出 wysiwyg 或收掉浮窗
+                                                if (isImeSinkElement(document.activeElement)) return;
                                                 // 离表自动渲染（2026-11-18 题6 / 2026-11-19 TA：100ms）——
                                                 // 劫持分支只投影数据不渲染——焦点最终没归位（用户点表外
                                                 // 正文等）时，把该格渲染回显示态，块不停留源码态
@@ -2804,6 +3158,24 @@ export function renderBlock(
                                                 populateCell(td, cell.t, grid, sourcePath, resolveImage, onTodoToggle(r, c), handleOpenLink);
                                                 td.dataset.vtView = 'view';
                                                 scheduleMathRender(td);
+                                                // 若确已退出编辑态且无选区/弹出条/焦点恢复在途，同步收起浮窗与编辑态，
+                                                // 避免“光标消失、退出编辑态、浮窗残留且按钮还能用”的分裂状态
+                                                const uiClick = document.body.dataset.vtBarClick === '1'
+                                                        || document.body.dataset.vtModeClick === '1';
+                                                const popupOpen = toolbar.popupOpen || document.body.dataset.vtPopupOpen === '1';
+                                                if (shouldHideToolbarOnD2Timeout({
+                                                        tableConnected: table.isConnected,
+                                                        focusInTable: table.contains(document.activeElement),
+                                                        focusInImeSink: isImeSinkElement(document.activeElement),
+                                                        hasSelection: selRects.length > 0,
+                                                        popupOpen,
+                                                        uiClick,
+                                                        restorePending: !!pendingFocusRestore || focusRestoreArmed || !!pendingImeTransfer,
+                                                })) {
+                                                        if (toolbar.cellEl === td) toolbar.hide();
+                                                        hideEditingUi();
+                                                        updateEdgeBars();
+                                                }
                                         }, 100);
                                         return;
                                 }
@@ -2820,9 +3192,9 @@ export function renderBlock(
                                 // 本次编辑只存在于即将销毁的实例里 → "切预览刚编辑的内容被删"。
                                 // 这里立即提交一次写回文件（contentChanged 才提交，避免重渲染摘格时双写）
                                 if (!table.isConnected) {
-                                        if (contentChanged) {
-                                                commit();
+                                        if (contentChanged || pendingDirty) {
                                                 pendingDirty = false;
+                                                commit();
                                         }
                                         return;
                                 }
@@ -3194,11 +3566,14 @@ export function renderBlock(
                     const userMovedFocusAway = (): boolean => {
                             const holder = document.activeElement;
                             if (holder == null || !holder.instanceOf(HTMLElement)) return false;
-                            if (!holder.isConnected) return false;
-                            if (table.contains(holder)) return false;
-                            if (holder.closest('.vt-bar, .vt-bottom-bar, .vt-c-strip, .vt-a-strip')) return false;
-                            if (!isStealLikeFocus(holder, table)) return true;
-                            return Date.now() - lastOutsidePointerAt < 2000;
+                            const isSink = isImeSinkElement(holder);
+                            return shouldTreatAsUserMovedFocusAway({
+                                    holder,
+                                    table,
+                                    isStealLike: isStealLikeFocus(holder, table),
+                                    isImeSink: isSink,
+                                    msSinceOutsidePointer: Date.now() - lastOutsidePointerAt,
+                            });
                     };
                     /** 焦点还在弹出条上（字号滑条会话中触发了重渲染），且恢复目标就是弹出条引用的那一格：
                      *  焦点不抢回格子——滑条还在手里；浮窗连同弹出条接到同一格的新 td 上即可 */
@@ -3230,6 +3605,36 @@ export function renderBlock(
                             return false;
                         }
                         if (!isCreation && userMovedFocusAway()) return false;
+                        // 正在 imeSink 中进行拼音合成：不强行夺焦（否则打断合成丢开头 1-3 字母），
+                        // 登记交接回调，等 compositionend 后原子搬入新格并完成编辑态恢复
+                        if (!isCreation && imeSink && imeSinkComposing && imeSink.isConnected) {
+                                setPendingImeTransfer((text) => {
+                                        if (!td.isConnected) {
+                                                disarmFocusRestore();
+                                                return;
+                                        }
+                                        if (focusCell(fr, fc, caretAtEnd, textOffset, textOffsetEnd) || document.activeElement === td) {
+                                                const keys = pendingKeys.splice(0, pendingKeys.length);
+                                                disarmFocusRestore();
+                                                if (keys.length) replayKeys(td, keys);
+                                                if (text) {
+                                                        if (!insertCommittedText(td, text)) replayKeys(td, [...text]);
+                                                }
+                                                finishInitialFocus(fr, fc);
+                                        } else {
+                                                disarmFocusRestore();
+                                                const tc = toolbar.cellEl;
+                                                if ((!tc || !tc.isConnected || table.contains(tc))
+                                                        && !selRects.length && !toolbar.popupOpen
+                                                        && document.body.dataset.vtPopupOpen !== '1') {
+                                                        toolbar.hide();
+                                                        hideEditingUi();
+                                                }
+                                        }
+                                });
+                                restoredNow = true;
+                                return true;
+                        }
                         if (document.activeElement === td || focusCell(fr, fc, caretAtEnd, textOffset, textOffsetEnd)) {
                                         if (document.activeElement === td) {
                                                 // 焦点恢复空窗里截留的按键补发（见 installFocusNet）
@@ -3245,6 +3650,7 @@ export function renderBlock(
                                         const holder = document.activeElement;
                                         const yieldsToUser = (holder != null && holder.instanceOf(HTMLElement))
                                                 && holder !== document.body
+                                                && !isImeSinkElement(holder)
                                                 && !holder.closest('.cm-editor');
                                         if (!yieldsToUser) window.setTimeout(tryInitialFocus, 150);
                                 }
@@ -3258,9 +3664,20 @@ export function renderBlock(
                         } else if (!(restoredNow = tryInitialFocus())) {
                                 // 编辑恢复：先同步聚焦了一次——新 td 此刻已可聚焦的话，焦点在同一个任务里就
                                 // 接上，重建期间排队的按键派发时焦点已经就位，没有空窗。
-                                // 没成（容器尚未挂载 / 用户已把焦点放到别处）→ 下一帧再试一次；仍不行就放弃并停止截留按键
+                                // 没成（容器尚未挂载 / 用户已把焦点放到别处）→ 下一帧再试一次；仍不行就放弃并停止截留按键、收起残留浮窗
                                 window.requestAnimationFrame(() => {
-                                        if (!tryInitialFocus()) disarmFocusRestore();
+                                        if (!tryInitialFocus()) {
+                                                disarmFocusRestore();
+                                                if (!table.contains(document.activeElement)
+                                                        && !isImeSinkElement(document.activeElement)
+                                                        && !selRects.length
+                                                        && !toolbar.popupOpen
+                                                        && document.body.dataset.vtPopupOpen !== '1') {
+                                                        const tc = toolbar.cellEl;
+                                                        if (!tc || !tc.isConnected || table.contains(tc)) toolbar.hide();
+                                                        hideEditingUi();
+                                                }
+                                        }
                                 });
                         }
                 }
@@ -3274,7 +3691,7 @@ export function renderBlock(
         // 用模块级 lastTableFocus（td focus 时登记，真离表已清）恢复同格；表外点击 2s 内不抢
         //（点表外引发的光标离开代码块 widget 重建属用户真离表，不得抢回焦点）
         // 精确恢复已在上面同步完成的，这里不能再调无偏移的 focusCell——它会把光标拨回格首
-        if (!pendingFocusRestore && !restoredNow) {
+        if (!pendingFocusRestore && !restoredNow && !imeSinkComposing) {
                 const rc = reviveRC
                         ?? (lastTableFocus && lastTableFocus.host === el
                                 && Date.now() - lastTableFocus.at < 2000
@@ -3283,7 +3700,9 @@ export function renderBlock(
                 if (rc) {
                         const tdRv = cellMap[rc.r]?.[rc.c];
                         // 带上记下的光标位置（没有就还是落格首）
-                        if (tdRv?.isConnected) focusCell(rc.r, rc.c, false, rc.off, rc.end);
+                        if (tdRv?.isConnected) {
+                                focusCell(rc.r, rc.c, false, rc.off, rc.end);
+                        }
                 }
         }
 
@@ -3446,14 +3865,19 @@ function keepCaretXInTd(td: HTMLElement, x: number): void {
 }
 
 function normalizeCellHtml(html: string): string {
-        const trimmed = html.trim();
-        if (!trimmed) return '';
+        // GitHub #3：不去尾部空白。打字途中（空格刚敲下、下一个词还没出来）任何一次落盘重建或
+        // 失焦收尾都会把格尾空格吃掉：词粘在一起，且源码变短后重建的光标落点随之后偏。
+        // 首部清理只清占位类空白（nbsp / 零宽 / 换行 / 制表）；用户敲的普通空格保留
+        //（2026-12-22 用户报「打空格再打 123，刚打完空格还在，不动光标等一会儿首空格被吃」：
+        // 提交投影走这里，行首空格被当残骸清掉，与尾空格同理应保留）。「只有空白算空内容」照旧
+        const trimmed = html.replace(/^[\u00a0\u200B\uFEFF\t\n\r\f\v]+/, '');
+        if (!trimmed.trim()) return '';
         // 全选删除后的残骸（<br>、<div><br></div>、空白/nbsp 任意组合）= 空内容：
         // 保留会让"删除内容"看起来无效（源码留 <br> 垃圾，下次渲染多出空行）
         if (/^(?:(?:<div[^>]*>)?\s*<br\s*\/?>\s*(?:<\/div>)?|(?:&nbsp;|\u00a0|\s))+$/.test(trimmed)) return '';
         return trimmed
                 .replace(/^<(div|p)>\s*(<br\s*\/?>)?\s*<\/\1>/i, '')
-                .replace(/^(&nbsp;|\u00a0|\s)+/, '')
+                .replace(/^(&nbsp;|\u00a0|[\t\n\r\f\v])+/, '')
                 // 用户输入的字面 <br>（contenteditable 转义为实体）→ 还原为真换行标签：
                 // 渲染换行、导出 markdown 表格均为可渲染的 <br>，而非 &lt;br&gt; 字符
                 .replace(/&lt;(br\s*\/?)&gt;/gi, '<$1>');
@@ -3967,35 +4391,105 @@ function stripInlineFormat(src: string): string {
         return src.replace(/<\/?(?:b|i|u|s|em|strong|mark|sub|sup|small|big|del|ins|kbd|font|span)\b[^>]*>/gi, '');
 }
 
-/** 复制菜单位置（选区 → 逐矩形 TSV；单格 → 格内容）到剪贴板 */
+/** 右键菜单复制/剪切随系统剪贴板附带的「二维源码原文」类型。
+ *  剪贴板多类型写入接口规定自定义类型名必须带 web 前缀，否则整次写入被拒；
+ *  读回时各家内核大小写不一（web/Web），比较时统一按小写（见 pasteCtxFromClipboard） */
+const VTABLE_CELLS_MIME = 'web application/x-vtable-source';
+
+/** 单元格源码 → 给外部软件的「带格式网页文本」：源码里的 HTML 标签原样保留，换行转 <br>
+ *  （markdown 类语法不转换，保持原样——它主要服务「HTML 标签格式」的内容） */
+function cellHtmlForClipboard(src: string): string {
+        return src.replace(/\r?\n/g, '<br>');
+}
+
+/** Vtable 自己复制/剪切时随剪贴板附带的二维「源码原文」（JSON，换行、制表符都不怕失真） */
+function packVtCells(cells: string[][]): string {
+        return JSON.stringify({ v: 1, cells });
+}
+
+function unpackVtCells(json: string): string[][] | null {
+        try {
+                const o = JSON.parse(json) as unknown;
+                if (o == null || typeof o !== 'object' || !('cells' in o)) return null;
+                const cells = (o as { cells?: unknown }).cells;
+                if (!Array.isArray(cells)) return null;
+                const out: string[][] = [];
+                for (const row of cells) {
+                        if (!Array.isArray(row)) return null;
+                        const line: string[] = [];
+                        for (const cell of row) {
+                                if (typeof cell !== 'string') return null;
+                                line.push(cell);
+                        }
+                        out.push(line);
+                }
+                return out.length ? out : null;
+        } catch {
+                return null;
+        }
+}
+
+/** 写入系统剪贴板（2026-12-17 用户要求右键菜单「后台直接接系统」）：
+ *  纯文本 + 带格式网页文本 + Vtable 源码原文一次写全；宿主不支持多类型写入时退回纯文本 */
+function writeSystemClipboard(plain: string, html: string, vtCells: string): void {
+        const clip = navigator.clipboard;
+        const fallback = () => {
+                try {
+                        void clip?.writeText?.(plain)?.catch?.(() => { /* 剪贴板失败静默 */ });
+                } catch { /* 环境无 clipboard API */ }
+        };
+        if (!clip || typeof clip.write !== 'function' || typeof ClipboardItem === 'undefined') { fallback(); return; }
+        try {
+                void clip.write([new ClipboardItem({ 'text/plain': plain, 'text/html': html, [VTABLE_CELLS_MIME]: vtCells })])
+                        .catch(() => fallback());
+        } catch { fallback(); }
+}
+
+/** 复制菜单位置（选区 → 所选各格；单格 → 格内容）到系统剪贴板。
+ *  过去只写一份「剥掉标签的纯文本」→ 带格式的文字粘到别的格就成了纯文本（2026-12-17 用户报）。 */
 function copyCtxToClipboard(ctx: MenuCtx): void {
-        // 普通文本复制（与剪切同逻辑，只是不删原文）：选区 = 行按 \n、格按 \t 顺次拼接；单格 = 格文本
-        let text = '';
+        const srcCells: string[][] = [];
+        // 2026-12-20 用户要求：右键时格内框选了文字 → 复制/剪切的是这段局部（与样式命令的目标一致），不是整格。
+        // 有选框时仍按选框走（选框优先）
+        const ts = ctx.textSel;
+        if (!(ctx.sel && ctx.sel.rects.length) && ts && ts.b > ts.a) {
+                const src = ctx.grid[ctx.r]?.[ctx.c]?.t ?? '';
+                const piece = src.slice(Math.max(0, ts.a), Math.min(src.length, ts.b));
+                writeSystemClipboard(cellPlainText(piece), '<table><tr><td>' + cellHtmlForClipboard(piece) + '</td></tr></table>', packVtCells([[piece]]));
+                return;
+        }
         if (ctx.sel && ctx.sel.rects.length) {
-                const lines: string[] = [];
                 for (const rc of ctx.sel.rects) {
                         for (let r = rc.r1; r <= rc.r2; r++) {
-                                const cells: string[] = [];
+                                const row: string[] = [];
                                 for (let c = rc.c1; c <= rc.c2; c++) {
                                         const cd = ctx.grid[r]?.[c];
-                                        cells.push(cd ? cellPlainText(cd.t) : '');
+                                        row.push(cd ? cd.t : '');
                                 }
-                                lines.push(cells.join('\t'));
+                                srcCells.push(row);
                         }
                 }
-                text = lines.join('\n');
         } else {
                 const cd = ctx.grid[ctx.r]?.[ctx.c];
-                text = cd ? cellPlainText(cd.t) : '';
+                srcCells.push([cd ? cd.t : '']);
         }
-        try {
-                void navigator.clipboard?.writeText(text)?.catch?.(() => { /* 剪贴板失败静默 */ });
-        } catch { /* 环境无 clipboard API */ }
+        const plain = srcCells.map(row => row.map(cellPlainText).join('\t')).join('\n');
+        const html = '<table>' + srcCells.map(row => '<tr>' + row.map(src => '<td>' + cellHtmlForClipboard(src) + '</td>').join('') + '</tr>').join('') + '</table>';
+        writeSystemClipboard(plain, html, packVtCells(srcCells));
 }
 
 /** 清空内容：选区 → 清空所选；单格 → 清空本格（光标保持） */
 function clearCtxContent(ctx: MenuCtx): void {
         if (ctx.sel && ctx.sel.rects.length) { ctx.sel.clearContent(); return; }
+        // 2026-12-20 用户要求：右键时格内框选了文字 → 剪切只删这段局部（原处其余内容不动）
+        const ts = ctx.textSel;
+        const cd = ctx.grid[ctx.r]?.[ctx.c];
+        if (ts && ts.b > ts.a && cd) {
+                const a = Math.max(0, ts.a);
+                const b = Math.min(cd.t.length, ts.b);
+                ctx.apply(() => { cd.t = cd.t.slice(0, a) + cd.t.slice(b); });
+                return;
+        }
         ctx.apply(() => { ctx.grid[ctx.r][ctx.c].t = ''; });
 }
 
@@ -4007,31 +4501,105 @@ function plainToCellHtml(text: string): string {
 /** 粘贴：读剪贴板纯文本写入。选区 = TSV 网格（行 \n、格 \t）从选区第一矩形左上角开始铺（与复制对称，
  *  跳过合并占位格/越界）；单格 = 整段写本格。读不到（未授权/空）提示后静默返回。
  *  异步窗口风险：grid 判空防越界；ctx.apply 内部自带提交重渲染 */
-function pasteCtxFromClipboard(ctx: MenuCtx): void {
-        void navigator.clipboard?.readText?.()?.then((text) => {
-                if (!text) return;
-                const rows = text.replace(/\r/g, '').split('\n').map(l => l.split('\t'));
-                if (ctx.sel && ctx.sel.rects.length) {
-                        const rc = ctx.sel.rects[0];
-                        ctx.apply(() => {
-                                for (let dr = 0; dr < rows.length; dr++) {
-                                        for (let dc = 0; dc < rows[dr].length; dc++) {
-                                                const cd = ctx.grid[rc.r1 + dr]?.[rc.c1 + dc];
-                                                if (!cd || !visible(cd)) continue;
-                                                cd.t = plainToCellHtml(rows[dr][dc]);
-                                        }
-                                }
-                        });
-                        return;
-                }
+/** 粘贴纯文本的既有规则：按行、制表符拆成行列；有选区从选区左上角覆盖，无选区整段放进右键格 */
+function applyClipboardText(ctx: MenuCtx, text: string): void {
+        const rows = text.replace(/\r/g, '').split('\n').map(l => l.split('\t'));
+        if (ctx.sel && ctx.sel.rects.length) {
+                const rc = ctx.sel.rects[0];
                 ctx.apply(() => {
-                        const cd = ctx.grid[ctx.r]?.[ctx.c];
-                        if (!cd) return;
-                        cd.t = plainToCellHtml(text);
+                        for (let dr = 0; dr < rows.length; dr++) {
+                                for (let dc = 0; dc < rows[dr].length; dc++) {
+                                        const cd = ctx.grid[rc.r1 + dr]?.[rc.c1 + dc];
+                                        if (!cd || !visible(cd)) continue;
+                                        cd.t = plainToCellHtml(rows[dr][dc]);
+                                }
+                        }
                 });
-        }).catch(() => {
-                new Notice(t('无法读取剪贴板（可能未授权）', 'Cannot read clipboard (permission denied)'));
+                return;
+        }
+        ctx.apply(() => {
+                const cd = ctx.grid[ctx.r]?.[ctx.c];
+                if (!cd) return;
+                cd.t = plainToCellHtml(text);
         });
+}
+
+/** 二维单元格内容覆盖粘贴：有选区从选区左上角起，否则从右键格起；越界吞掉 */
+function pasteCtxCells(ctx: MenuCtx, cells: string[][]): void {
+        const sel = ctx.sel;
+        const r0 = sel && sel.rects.length ? sel.rects[0].r1 : ctx.r;
+        const c0 = sel && sel.rects.length ? sel.rects[0].c1 : ctx.c;
+        ctx.apply(() => {
+                for (let dr = 0; dr < cells.length; dr++) {
+                        for (let dc = 0; dc < cells[dr].length; dc++) {
+                                const cd = ctx.grid[r0 + dr]?.[c0 + dc];
+                                if (!cd || !visible(cd)) continue;
+                                cd.t = cells[dr][dc];
+                        }
+                }
+        });
+}
+
+/** 带格式网页文本 → 二维单元格内容：表格 → 逐格取内容；行内片段 → 单格。无法识别 → false */
+function applyClipboardHtml(ctx: MenuCtx, html: string): boolean {
+        if (/<table[\s>]/i.test(html)) {
+                const rows: string[][] = [];
+                for (const tr of Array.from(parseTrustedHtml(html).querySelectorAll('tr'))) {
+                        const row: string[] = [];
+                        for (const cellEl of Array.from(tr.querySelectorAll('td, th'))) {
+                                const piece = htmlToSourcePiece(cellEl.innerHTML);
+                                row.push(piece || (cellEl.textContent ?? ''));
+                        }
+                        if (row.length) rows.push(row);
+                }
+                if (!rows.length) return false;
+                pasteCtxCells(ctx, rows);
+                return true;
+        }
+        const piece = htmlToSourcePiece(html);
+        if (!piece) return false;
+        pasteCtxCells(ctx, [[piece]]);
+        return true;
+}
+
+/** 粘贴菜单：读系统剪贴板（2026-12-17 用户要求右键菜单「后台直接接系统」）。
+ *  读取顺序 = Vtable 自己复制/剪切的「源码原文」（格式与全部语法精确还原）
+ *  → 带格式网页文本（保留加粗等）→ 纯文本（既有规则）。宿主不支持多类型读取时退回纯文本 */
+function pasteCtxFromClipboard(ctx: MenuCtx): void {
+        const clip = navigator.clipboard;
+        const byText = () => {
+                void clip?.readText?.()?.then((text) => {
+                        if (text) applyClipboardText(ctx, text);
+                }).catch(() => {
+                        new Notice(t('无法读取剪贴板（可能未授权）', 'Cannot read clipboard (permission denied)'));
+                });
+        };
+        if (!clip || typeof clip.read !== 'function' || typeof ClipboardItem === 'undefined') { byText(); return; }
+        void clip.read().then(async (items) => {
+                for (const item of items) {
+                        const types = item.types ?? [];
+                        try {
+                                const vtType = types.find((ty) => ty.toLowerCase() === VTABLE_CELLS_MIME);
+                                if (vtType) {
+                                        const cells = unpackVtCells(await (await item.getType(vtType)).text());
+                                        if (cells) { pasteCtxCells(ctx, cells); return; }
+                                }
+                                if (types.includes('text/html')) {
+                                        const html = await (await item.getType('text/html')).text();
+                                        if (applyClipboardHtml(ctx, html)) return;
+                                }
+                        } catch { /* 单项读取失败：试下一项 */ }
+                }
+                for (const item of items) {
+                        try {
+                                if (item.types.includes('text/plain')) {
+                                        const text = await (await item.getType('text/plain')).text();
+                                        if (text) { applyClipboardText(ctx, text); return; }
+                                }
+                        } catch { /* 试下一项 */ }
+                }
+                byText();
+        }).catch(() => byText());
 }
 
 /** 对齐的单格/选区双路：有选区批量（selOps.align→commitSel）；无选区（右键单格，sel=null）
@@ -4344,6 +4912,16 @@ function showCellMenu(
         const apply = (fn: () => void, shift?: FocusShift) => {
                 flushCell();
                 fn();
+                // 2026-12-18 用户报右键剪切「原处没删掉，闪一下退出编辑状态，然后迅速补回去了」：
+                // 改文本的菜单动作只改了数据，右键格仍在编辑态显示着旧内容 → 随后的落盘/失焦收尾
+                // 会把这份旧内容再「收」回数据并写回（补回）。提交前把编辑格的显示同步成新内容
+                const ae = document.activeElement;
+                if (ae && ae.instanceOf(HTMLElement) && ae.tagName === 'TD' && isWysiwyg(ae)) {
+                        const rr = parseInt(ae.dataset.vtR ?? '-1', 10);
+                        const cc = parseInt(ae.dataset.vtC ?? '-1', 10);
+                        const cd2 = grid[rr]?.[cc];
+                        if (cd2 && projectSource(ae) !== cd2.t) resyncCellFromSource(ae, cd2.t);
+                }
                 onCommit(shift);
         };
         /** 片段级源码变换（文字选区目标；与浮窗 fmt 同构的 11-01 验证路径）：

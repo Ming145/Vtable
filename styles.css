@@ -1628,3 +1628,17 @@ body.vt-right-sidebar-open .vt-bottom-bar {
         transform: scale(1.8);
         transform-origin: bottom right;
 }
+
+/* 输入法承接元素（保存重建的空窗里接住输入法首键的合成）：固定在视口内、不可见、不拦指针 */
+.vt-ime-sink {
+	position: fixed;
+	left: 8px;
+	top: 8px;
+	width: 2px;
+	height: 2px;
+	overflow: hidden;
+	opacity: 0.01;
+	color: transparent;
+	caret-color: transparent;
+	pointer-events: none;
+}

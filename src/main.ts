@@ -123,6 +123,21 @@ const LEGACY_DEFAULT_CONTEXT_MENU = [
         'vt.pickColor',
 ].join('\n');
 
+/** 跳顶根因修复（2026-12-12）：Obsidian 的 Editor.replaceRange 固定自带「把编辑器光标滚进视口」
+ *  （真机级实测：它发出的事务参数里 scrollIntoView 为 true）。在表格里打字、勾选、对齐时编辑器光标
+ *  并不在表格处——点单元格不会移动它，通常停在文档开头。这次滚动也不是立刻执行：它作为「待执行的
+ *  滚动目标」挂在视图状态里，等后续某一帧重排时才执行，恰好落在表格全部重建、文档只剩纯文本
+ *  高度的瞬间 → 视口被滚到文档开头并被卡在那里，之后按方向键/空格变成滚页面（多表文稿高发）。
+ *  写回返回的同一刻把这个目标清掉 = 取消这次滚动。文档写入、撤销历史、表格重渲染都与原来
+ *  完全一致（实测两种写法只差这一步：绕开 replaceRange 反而会让表格不再重渲染，故不可替代）。
+ *  viewState.scrollTarget 是 CodeMirror 6 的内部字段：取不到（宿主版本差异）时不做任何事，
+ *  行为退回原状，不产生新副作用。 */
+function cancelPendingEditorReveal(editor: Editor): void {
+        const cm = (editor as unknown as { cm?: { viewState?: { scrollTarget?: unknown } } }).cm;
+        const viewState = cm?.viewState;
+        if (viewState && 'scrollTarget' in viewState) viewState.scrollTarget = null;
+}
+
 /** 菜单配置 → 动作 id 集合（去分隔线/图标/组内分隔符，排序后比较：忽略顺序与行形态） */
 function menuActionKey(src: string): string {
         return src.split('\n')
@@ -294,7 +309,7 @@ export default class VtPlugin extends Plugin {
                                 this.deleteCurrentVtable(ed);
                         },
                 });
-                
+
                 this.toolbar = new Toolbar();
                 this.toolbar.rebuild({ bottomBar: this.settings.useBottomBar, noWrapper: this.settings.noColorFontWrapper });
                 this.toolbar.setDefaultSizes(
@@ -326,6 +341,18 @@ export default class VtPlugin extends Plugin {
                 this.registerDomEvent(document, 'visibilitychange', () => {
                         if (document.visibilityState === 'hidden') this.toolbar.hide();
                 });
+                // 延迟自动落盘期间：窗口关闭/退出/手动保存 Ctrl/Cmd+S 时强制把活跃单元格内容写回文档
+                this.registerDomEvent(window, 'beforeunload', () => {
+                        flushAllTableControllers();
+                });
+                this.registerEvent(this.app.workspace.on('quit', () => {
+                        flushAllTableControllers();
+                }));
+                this.registerDomEvent(document, 'keydown', (e: KeyboardEvent) => {
+                        if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 's') {
+                                flushAllTableControllers();
+                        }
+                }, true);
                 // 2026-10-30 误杀修复：原判定"焦点落在表外即 hide"——但点击表格时 CM/内核会把
                 // activeElement 瞬时挪到编辑器容器（D 案同源干预，每次点击必发、与间隔无关），
                 // focusin(cm-content) 冒泡即触发 hide → 点两次单元格浮窗必消失且不恢复（focus 不重发）。
@@ -456,6 +483,7 @@ export default class VtPlugin extends Plugin {
         }
 
         onunload() {
+                flushAllTableControllers();
                 this.toolbar?.destroy();
         }
 
@@ -1084,8 +1112,21 @@ export default class VtPlugin extends Plugin {
 
         /** 将新的表格源文本写回代码块内部（围栏之间的行） */
         private writeBack(el: HTMLElement, ctx: MarkdownPostProcessorContext, newSource: string) {
-                const view = this.app.workspace.getActiveViewOfType(MarkdownView);
-                if (!view) return;
+                // GitHub #2：行号属于「表格所在笔记」，写回必须用它的编辑器。活动笔记已切走（或这是
+                // 别处嵌入）时，把表格源写进活动笔记会整段顶掉那一行的内容。改用该笔记已打开的编辑器；
+                // 该笔记没有打开 → 无处安全落笔，提示并放弃本次写入（内存数据保留，下次成功写回带上）
+                const sourcePath = ctx.sourcePath;
+                let view = this.app.workspace.getActiveViewOfType(MarkdownView);
+                const switched = !!(view && view.file?.path !== sourcePath);
+                if (!view || switched) {
+                        // 'markdown' 类型的叶子，其视图即 MarkdownView
+                        const owner = this.app.workspace.getLeavesOfType('markdown').find((leaf) => (leaf.view as MarkdownView).file?.path === sourcePath);
+                        if (!owner) {
+                                new Notice(t('表格所在笔记当前未打开，本次更改未写入', 'Vtable: the note containing this table is not open; this change was not saved'));
+                                return;
+                        }
+                        view = owner.view as MarkdownView;
+                }
                 const editor = view.editor;
 
                 // 任务7：live preview 下 getSectionInfo 偶发/恒为 null → 静默丢改动（待办勾选无反应）。
@@ -1095,6 +1136,22 @@ export default class VtPlugin extends Plugin {
                 if (info) this.sectionInfoCache.set(el, { lineStart: info.lineStart, lineEnd: info.lineEnd });
                 else info = this.sectionInfoCache.get(el) ?? null;
                 if (!info) info = this.locateBlockByDom(el, view);
+                // 换用表格所在笔记的编辑器时（#2）：行号可能已随别处改动漂移 → 与该笔记当前文本核对，
+                // 对不上就不写（宁可不写，不能写错位置）。
+                // 核对的是「这几行现在还是不是这张表的围栏块」（与 locateBlockByDom 同一判定）。
+                // 2026-12-20 修正：位置信息来自缓存时只有行号、没有当时的全文——上一版拿它比全文永远比不上，
+                // 「切到别的笔记后才发生的提交」（失焦收尾那次）全被当成内容已变而放弃 → 打完字立刻切走就丢字
+                if (info && switched) {
+                        const fenceOpen = editor.getLine(info.lineStart).startsWith('```');
+                        const fenceClose = editor.getLine(info.lineEnd).startsWith('```');
+                        // 围栏内首行是表格源码的开头，与本次要写的内容开头一致 = 位置还是这张表。
+                        // （不用「全文比对」：位置信息带的全文含义随宿主实现变化，比不上会把合法写入全拦掉）
+                        const headSame = editor.getLine(info.lineStart + 1).slice(0, 16) === newSource.slice(0, 16);
+                        if (!fenceOpen || !fenceClose || !headSame) {
+                                new Notice(t('表格所在笔记内容已变化，本次更改未写入', 'Vtable: the note containing this table has changed; this change was not saved'));
+                                return;
+                        }
+                }
                 if (!info) {
                         // 定位失败 = 本次改动无法落盘（内存数据仍保留，下次成功写回会带上）。
                         // 静默丢弃会让"打勾/编辑没存"无从排查，明确告知
@@ -1113,6 +1170,8 @@ export default class VtPlugin extends Plugin {
                 // bug4：写回前记录滚动锚点，renderBlock 重渲染稳定后按锚点还原（延迟多点校验）
                 noteScrollAnchor(el);
                 editor.replaceRange(newSource + '\n', from, to);
+                // 跳顶根因修复（2026-12-12）：取消 replaceRange 自带的「把编辑器光标滚进视口」
+                cancelPendingEditorReveal(editor);
 
                 if (scroller && before) {
                         const check = () => {

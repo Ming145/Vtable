@@ -27,6 +27,7 @@
 import { normalizeCellNewlines, tagColor } from './builder';
 import { parseMarkdownTable } from './paste-grid';
 import { parseTrustedHtml } from './html';
+import { compatExecCommand, compatKeyCode } from './compat';
 
 export interface WysiwygCtx {
         sourcePath: string;
@@ -240,9 +241,52 @@ export function isWysiwyg(td: HTMLElement): boolean {
         return td.dataset.vtWysiwyg === '1';
 }
 
-/** 问题1：该格是否正处于 IME 拼字中（合帧落盘回调须避开——commit 重写 DOM 会摧毁拼字会话） */
+/** 连续中文输入时，上一串 compositionend 到下一串 compositionstart 之间的保护窗口（ms）。
+ *  在此窗口内延迟节流落盘与宿主被动重建，避免在两串拼音切换瞬间打断 Windows TSF/Android IME 会话 */
+export const COMP_END_GRACE_MS = 600;
+/** 搜狗等外挂候选窗输入法可能在按键阶段不派发 compositionstart/update，仅派发 keydown(Process/229)。
+ *  每次收到 IME 键后维持该保护窗口（ms），每按一键刷新，直到 compositionend / 显式非 IME 键 / 停顿超时。 */
+export const IME_PENDING_MS = 1200;
+/** 连续打字（含中英文）停顿多久后才允许节流落盘触发 editor.replaceRange（ms）。
+ *  期间每个字符仍即时通过 projectActiveCellNow 写入内存 grid；失焦 / 切视图 / 隐藏页面仍立即落盘。 */
+export const TYPING_IDLE_MS = 800;
+
+const MODIFIER_KEYS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'NumLock', 'ScrollLock']);
+
+/** 判定 keydown 是否为输入法处理中的按键（覆盖搜狗等不派发 compositionstart 的 Windows TSF 场景） */
+export function isImeKeyEvent(e: { key?: string; keyCode?: number; isComposing?: boolean }): boolean {
+        if (e.isComposing === true) return true;
+        if (e.key === 'Process' || e.key === 'Dead') return true;
+        return (compatKeyCode(e as KeyboardEvent) || 0) === 229;
+}
+
+/** 问题1：该格是否正处于明确的 compositionstart~compositionend 拼字会话中 */
 export function isComposingCell(td: HTMLElement): boolean {
         return tdStates.get(td)?.composing === true;
+}
+
+/** 该格是否刚收到 Process/229 等 IME 按键、尚未结束或超时（搜狗外挂候选窗兜底信号） */
+export function isImeKeyPending(td: HTMLElement, pendingMs = IME_PENDING_MS): boolean {
+        const st = tdStates.get(td);
+        if (!st || !st.imePending || st.lastImeKeyAt == null) return false;
+        if (Date.now() - st.lastImeKeyAt < pendingMs) return true;
+        st.imePending = false;
+        st.lastImeKeyAt = undefined;
+        return false;
+}
+
+/** 该格是否正忙于 IME 输入（明确 composition 中，或刚收到 IME 按键 Process/229） */
+export function isImeBusyCell(td: HTMLElement): boolean {
+        return isComposingCell(td) || isImeKeyPending(td);
+}
+
+/** 该格是否处于 IME 拼字中、IME 按键在途中，或刚结束拼字、尚在连续输入保护窗口内 */
+export function isInCompositionGrace(td: HTMLElement, graceMs = COMP_END_GRACE_MS): boolean {
+        const st = tdStates.get(td);
+        if (!st) return false;
+        if (st.composing) return true;
+        if (isImeKeyPending(td)) return true;
+        return st.lastCompEndAt != null && Date.now() - st.lastCompEndAt < graceMs;
 }
 
 /** 进入所见即所得编辑：构建段 DOM（默认全渲染态，text 段恒源码） */
@@ -284,6 +328,62 @@ export function enterWysiwyg(td: HTMLElement, src: string, ctx: WysiwygCtx): voi
                 tail.textContent = lastIsBr ? '\u200B' : '\u00A0';
                 td.appendChild(tail);
         }
+}
+
+/** 本表是否有格子正处于明确的 compositionstart~end 会话中（严格态） */
+export function isStrictComposingWithin(root: HTMLElement): boolean {
+        for (const td of root.querySelectorAll('td')) {
+                if (isComposingCell(td)) return true;
+        }
+        return false;
+}
+
+/** 本表里是否有格子正处于输入法拼字中（含 IME 按键 Process/229 在途、或刚结束拼字仍在连续输入保护窗口内）。
+ *  render 入口据此决定：宿主自己重跑处理器时沿用不重建——重建会摘掉正在拼字的格子、打断合成 */
+export function isComposingWithin(root: HTMLElement): boolean {
+        for (const td of root.querySelectorAll('td')) {
+                if (isInCompositionGrace(td)) return true;
+                const st = tdStates.get(td);
+                if (st && st.compTimer != null) return true;
+        }
+        return false;
+}
+
+/** 本表里是否有格子正处于连续打字活跃期内（含 IME 拼字/按键在途/刚上屏保护窗/最近 800ms 有键入） */
+export function isTypingActiveWithin(root: HTMLElement, idleMs = TYPING_IDLE_MS): boolean {
+        const now = Date.now();
+        for (const td of root.querySelectorAll('td')) {
+                if (isInCompositionGrace(td)) return true;
+                const st = tdStates.get(td);
+                if (!st) continue;
+                if (st.compTimer != null) return true;
+                if (st.lastTypingAt != null && now - st.lastTypingAt < idleMs) return true;
+        }
+        return false;
+}
+
+/** 计算本表节流落盘还需等待的剩余毫秒数（保证每次打字停顿后及时落盘，不在打字中途劈入 replaceRange） */
+export function getDeferDelayMs(root: HTMLElement, minIdleMs: number): number {
+        const now = Date.now();
+        let wait = minIdleMs;
+        for (const td of root.querySelectorAll('td')) {
+                const st = tdStates.get(td);
+                if (!st) continue;
+                if (st.composing || st.compTimer != null) {
+                        wait = Math.max(wait, IME_PENDING_MS);
+                        continue;
+                }
+                if (st.imePending && st.lastImeKeyAt != null) {
+                        wait = Math.max(wait, IME_PENDING_MS - (now - st.lastImeKeyAt));
+                }
+                if (st.lastCompEndAt != null) {
+                        wait = Math.max(wait, COMP_END_GRACE_MS - (now - st.lastCompEndAt));
+                }
+                if (st.lastTypingAt != null) {
+                        wait = Math.max(wait, TYPING_IDLE_MS - (now - st.lastTypingAt));
+                }
+        }
+        return Math.max(minIdleMs, Math.ceil(wait));
 }
 
 export function exitWysiwyg(td: HTMLElement): void {
@@ -730,6 +830,56 @@ function srcOffsetWithin(el: HTMLElement, target: Node, offset: number): number 
         return acc;
 }
 
+/** 末尾锚点段内（可能仍残留 \u200B / \u00A0 占位符）的源码偏移：
+ *  忽略占位符；若 iPadOS/WebKit 输入法直接把中文写入空锚点段，则精确返回光标前的真实字符数。 */
+function anchorSourceOffsetWithin(el: HTMLElement, target: Node, offset: number): number {
+        const stripPlaceholder = (s: string) => s.replace(/[\u200B\u00A0]/g, '');
+        if (target === el) {
+                let accSelf = 0;
+                const kids = Array.from(el.childNodes);
+                for (let i = 0; i < Math.min(offset, kids.length); i++) {
+                        const n = kids[i];
+                        if (n.nodeType === Node.TEXT_NODE) accSelf += stripPlaceholder(n.textContent ?? '').length;
+                        else if (n.instanceOf(HTMLBRElement)) accSelf += 4;
+                        else accSelf += stripPlaceholder(looseNodeSource(n)).length;
+                }
+                return accSelf;
+        }
+        let acc = 0;
+        for (const n of Array.from(el.childNodes)) {
+                if (n === target) {
+                        if (n.nodeType === Node.TEXT_NODE) {
+                                return acc + stripPlaceholder((n.textContent ?? '').slice(0, offset)).length;
+                        }
+                        if (n.instanceOf(HTMLBRElement)) return acc + (offset > 0 ? 4 : 0);
+                        const inner = Array.from(n.childNodes).slice(0, offset).map(looseNodeSource).join('');
+                        return acc + stripPlaceholder(inner).length;
+                }
+                if (n.nodeType === Node.TEXT_NODE) acc += stripPlaceholder(n.textContent ?? '').length;
+                else if (n.instanceOf(HTMLBRElement)) acc += 4;
+                else acc += stripPlaceholder(looseNodeSource(n)).length;
+        }
+        return acc;
+}
+
+/** 修正 iPadOS/WebKit 在 compositionend 时把选区复位到拼字起点（如换行后的行首）的异常光标：
+ *  仅当当前与历史光标仍停在 <= startCaret 且提交文本确实完整出现在 startCaret 处时推进到词尾。 */
+export function resolveCompositionEndCaret(opts: {
+        startCaret: number | undefined;
+        currentCaret: number | null;
+        lastCaret: number;
+        committed: string;
+        fullSource: string;
+}): number {
+        const best = opts.currentCaret ?? opts.lastCaret;
+        const { startCaret, committed, fullSource } = opts;
+        if (startCaret != null && committed.length > 0 && best <= startCaret
+                && fullSource.slice(startCaret, startCaret + committed.length) === committed) {
+                return startCaret + committed.length;
+        }
+        return best;
+}
+
 /** td 直下游离位置（childNodes 第 idx 项之前）的源码偏移：段按 data-e 累进、游离 text 按长度累加。
  *  换行 <br> 计 4 字符（源码 '<br>' 的长度——换行的底层储存，光标映射必须计入）。
  *  接管段边缘输入时用——不能走 caretSourceOffset 的段映射（back 会映射到闭标记前，逆序插入） */
@@ -787,9 +937,18 @@ export function caretSourceOffset(td: HTMLElement): number | null {
                 // 偏移按 DOM 现算【不做 e-s clamp】——否则新输入被旧边界截断（光标错一位连环跳）
                 // 末尾锚点段（空占位段）读数恒为段起点 s：nbsp 前缘/后缘的 caret 都代表"源码末尾"，
                 // 锚点边界拦截（输入/删除走源码域）依赖这个稳定读数
-                if (loc.el.dataset.src === '' && loc.el.classList.contains(SEG_CLS)) return s;
+                if (loc.el.dataset.src === '' && loc.el.classList.contains(SEG_CLS)) {
+                        // 锚点仍为空（仅有占位符）→ 恒返段起点 s，保持锚点边界拦截稳定；
+                        // 若输入法（如 iPadOS WebKit）把正文直接写进了空锚点段 → 按剥离占位符后的真实偏移计算，
+                        // 防止 rebuild 后光标飞到该行最开头
+                        const real = srcTextOf(loc.el);
+                        if (!real) return s;
+                        if (loc.where === 'front') return s;
+                        if (loc.where === 'back') return s + (range.startContainer === td ? real.length : loc.innerF);
+                        return s + anchorSourceOffsetWithin(loc.el, range.startContainer, range.startOffset);
+                }
                 if (loc.where === 'front') return s;
-                if (loc.where === 'back') return s + loc.innerF;
+                if (loc.where === 'back') return s + (range.startContainer === td ? srcTextOf(loc.el).length : loc.innerF);
                 return s + loc.innerF;
         }
         // 渲染段：prefix 补偿映射。
@@ -857,6 +1016,11 @@ function rangeOffset(td: HTMLElement, node: Node, offset: number, snapToText = f
                 const prefix = segPrefix(host);
                 const contentLen = Math.max(0, raw.length - prefix - segSuffix(host));
                 return s + prefix + Math.min(f, contentLen);
+        }
+        // td 直属游离 text node（如空格子刚输入纯中文且暂未包裹 .vt-seg）：按前序节点累加 + 文本内偏移
+        if (node.nodeType === Node.TEXT_NODE && node.parentElement === td) {
+                const idx = Array.from(td.childNodes).indexOf(node as ChildNode);
+                if (idx >= 0) return looseOffsetAt(td, idx) + offset;
         }
         // 选区端点落在格直下换行 br 上（2026-10-24 用户真机实锤，pw scen-cb S2）：跨行拖选
         // 时 Chromium 常把边界设为 br 元素本身——此前直接 return null → selectionSourceRange
@@ -1136,7 +1300,20 @@ interface TdState {
          *  （贴渲染段后缘打字 → 字符应在块外 e；不能按误插位置 innerF 算） */
         lastLoc: { el: HTMLElement; where: 'inner' | 'front' | 'back'; innerF: number } | null;
         /** composing 超时兜底定时器（安卓 IME compositionend 丢失自愈） */
-        compTimer?: ReturnType<typeof setTimeout>;
+        compTimer?: ReturnType<typeof setTimeout> | null;
+        /** 最近一次 compositionend 的时刻（连续打字保护窗口判定用） */
+        lastCompEndAt?: number;
+        /** 最近一次收到 Process/229 等 IME 按键（搜狗等不派发 compositionstart 的输入法兜底） */
+        imePending?: boolean;
+        lastImeKeyAt?: number;
+        /** 最近一次在本格内键入/输入事件的时刻（连续打字期间推迟 replaceRange 落盘） */
+        lastTypingAt?: number;
+        /** 本轮 compositionstart 时刻的光标源码偏移（iPadOS/WebKit compositionend 复位行首兜底） */
+        compStartCaret?: number;
+        /** 本格是否已有 scheduleRebuild 定时器排队（由模块级改为按格独立，避免多格互吞重建） */
+        rebuildQueued?: boolean;
+        /** 已有待执行但因 IME 活跃而被延后的重建定时器 */
+        deferredRebuildTimer?: ReturnType<typeof setTimeout> | null;
         /** scheduleRebuild 排队时的光标快照：浏览器会在事件与定时器之间重置选区
          *  （实测 compEnd 后选区被重置回上次位置），执行时的"实时光标"不可信 */
         queuedCaret: number;
@@ -1180,8 +1357,9 @@ export function execCellCommand(td: HTMLElement): boolean {
         if (!td.contains(range.startContainer) || !td.contains(range.endContainer)) return false; // 选区跨出本格 → 不动
         const st = tdStates.get(td);
         if (!st || st.editing) return false;
-        // 栈空静默返回（不放行宿主撤销——格子内语义独立，防误撤编辑器文档）
-        const snap = st.undoStack.pop();
+        // 栈空：先看有没有落盘重建前转存来的撤销栈（2026-12-16「撤销命令无效」），仍空则静默返回
+        //（不放行宿主撤销——格子内语义独立，防误撤编辑器文档）
+        const snap = st.undoStack.pop() ?? adoptStashedUndo(td, st);
         if (!snap) return true;
         st.undoing = true;
         try {
@@ -1192,6 +1370,40 @@ export function execCellCommand(td: HTMLElement): boolean {
                 st.undoing = false;
         }
         return true;
+}
+
+/** 源码指纹（不追求强哈希，只用于「是不是同一张表」的认领核对） */
+export function hashSource(s: string): string {
+        let h = 2166136261;
+        for (let i = 0; i < s.length; i++) {
+                h ^= s.charCodeAt(i);
+                h = Math.imul(h, 16777619);
+        }
+        return (h >>> 0).toString(36);
+}
+
+/** 落盘重建前的撤销栈转存（2026-12-16 用户报「撤销命令无效」）：逐字落盘会让编辑器给本表换新容器，
+ *  挂在 td 状态上的撤销栈随之丢失——打字停顿一下（落盘）后再撤销就没有任何反应。
+ *  提交前由 render.ts 调用：按「写回后的源码指纹 + 行列」转存，新格执行撤销时认领接回（见 adoptStashedUndo） */
+let stashedUndo: { key: string; r: number; c: number; stack: { src: string; caret: number }[]; at: number } | null = null;
+
+export function stashUndoForRebuild(td: HTMLElement, key: string, r: number, c: number): void {
+        const st = tdStates.get(td);
+        if (!st || !st.undoStack.length) return;
+        stashedUndo = { key, r, c, stack: st.undoStack.slice(), at: Date.now() };
+}
+
+/** 撤销执行时认领转存的撤销栈（此刻 td 已挂到表上，可按表源码指纹核对身份）；
+ *  认领后并入本格的撤销栈，返回原栈顶快照；对不上（别的表/别的格/已过期）→ 不认，返回 undefined */
+function adoptStashedUndo(td: HTMLElement, st: TdState): { src: string; caret: number } | undefined {
+        const s = stashedUndo;
+        if (!s) return undefined;
+        if (Date.now() - s.at > 300000) { stashedUndo = null; return undefined; }
+        if (td.dataset.vtR !== String(s.r) || td.dataset.vtC !== String(s.c)) return undefined;
+        if (td.closest('table')?.dataset.vtSrcKey !== s.key) return undefined;
+        st.undoStack.push(...s.stack);
+        stashedUndo = null;
+        return st.undoStack.pop();
 }
 
 /** 问题1：每打一个字符落盘一次。输入/程序化编辑完成后通知宿主（render.ts 合帧落盘）。
@@ -1208,53 +1420,114 @@ export function attachWysiwyg(td: HTMLElement, ctx: WysiwygCtx): void {
         const st: TdState = { ctx, composing: false, suppress: false, editing: false, lastSrcSeg: null, lastCaret: 0, lastLoc: null, undoStack: [], queuedCaret: 0, hugged: new Set() };
         tdStates.set(td, st);
 
+        // 捕获阶段追踪 IME 按键（Process/229）与连续打字活跃时刻：
+        // 搜狗等外挂候选窗输入法可能在打字途中不派发 compositionstart/update，但每次击键都会派发
+        // keydown(Process/229)。放在 capture 层可先于 st.editing/preventDefault/stopPropagation 记录信号。
+        td.addEventListener('keydown', (e) => {
+                if (!isWysiwyg(td)) return;
+                const now = Date.now();
+                const imeEvt = isImeKeyEvent(e);
+                if (imeEvt) {
+                        st.imePending = true;
+                        st.lastImeKeyAt = now;
+                        st.lastTypingAt = now;
+                        return;
+                }
+                if (MODIFIER_KEYS.has(e.key)) return;
+                st.imePending = false;
+                st.lastImeKeyAt = undefined;
+                if ((e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey)
+                        || e.key === 'Backspace' || e.key === 'Delete' || e.key === 'Enter') {
+                        st.lastTypingAt = now;
+                }
+        }, true);
+
+        const armCompTimer = () => {
+                if (st.compTimer) window.clearTimeout(st.compTimer);
+                st.compTimer = window.setTimeout(() => { st.composing = false; st.compTimer = null; }, 3000);
+        };
+
         td.addEventListener('compositionstart', () => {
                 st.composing = true;
+                st.lastTypingAt = Date.now();
+                st.compStartCaret = caretSourceOffset(td) ?? st.lastCaret;
                 // 兜底：部分安卓 IME 中断时不派发 compositionend（拼字会话已死但标志卡 true），
                 // 长时间无 composition 更新即静默复位（不重建，等下一次输入自然触发）
-                if (st.compTimer) window.clearTimeout(st.compTimer);
-                st.compTimer = window.setTimeout(() => { st.composing = false; st.compTimer = null; }, 3000);
+                armCompTimer();
         });
         td.addEventListener('compositionupdate', () => {
-                if (st.compTimer) window.clearTimeout(st.compTimer);
-                st.compTimer = window.setTimeout(() => { st.composing = false; st.compTimer = null; }, 3000);
+                st.composing = true;
+                st.lastTypingAt = Date.now();
+                armCompTimer();
         });
         td.addEventListener('compositionend', (e) => {
+                const now = Date.now();
+                const compStartCaret = st.compStartCaret;
+                st.compStartCaret = undefined;
                 st.composing = false;
+                st.imePending = false;
+                st.lastImeKeyAt = undefined;
+                st.lastCompEndAt = now;
+                st.lastTypingAt = now;
                 if (st.compTimer) { window.clearTimeout(st.compTimer); st.compTimer = null; }
+                const committed = (e).data ?? '';
                 // Win 桌面版 Obsidian 智能标点：中文冒号提交后被宿主擅自替换为英文":"，
                 // 光标被弄到冒号【前面】（win 100%，移动端无此转换）。内容是宿主的功能不纠正，
                 // 只修光标：提交"："后多拍检查，若光标停在某个':'之前则拨回其后。
                 // 触发条件是【提交"："】——宿主的替换发生在 compEnd 之后，此刻 DOM 可能还是"："；
                 // 若宿主没转换（移动端）→ 光标前一字符是"："不是':' → 自然不拨。
                 // 三拍 60/300/800ms：宿主替换时机不可知，多保险；每次拨正前确认 activeElement
-                // 仍是 td（用户已点走则不碰）
-                if ((e).data === '：') {
+                // 仍是 td（用户已点走则不碰）且没有正在进行的 IME 会话或待处理按键
+                if (committed === '：') {
                         const fixColonCaret = () => {
-                                if (!isWysiwyg(td) || st.composing) return;
+                                if (!isWysiwyg(td) || st.composing || isImeKeyPending(td)) return;
                                 if (document.activeElement !== td) return;
                                 const off = caretSourceOffset(td);
                                 if (off == null) return;
                                 const src = projectSource(td);
                                 // 光标恰好停在某个':'之前（宿主转换把光标丢在冒号前）→ 拨到冒号后
-                                if (src[off] === ':') placeSuppressed(td, st, off + 1);
+                                if (src[off] === ':') {
+                                        placeSuppressed(td, st, off + 1);
+                                }
                         };
                         window.setTimeout(fixColonCaret, 60);
                         window.setTimeout(fixColonCaret, 300);
                         window.setTimeout(fixColonCaret, 800);
                 }
-                scheduleRebuild(td, st, false); // compEnd 派发过程会重置选区，快照不可信
-                // 问题1：拼字结束补一次落盘（拼字期间不落盘，避免 commit 重写 DOM 摧毁会话）
+                // 连续中文输入保护：普通文本提交且段结构未变时，就地更新段偏移而不清空 DOM / 重置选区
+                // （防止 Windows TSF 搜狗/微软拼音在下一串拼音刚起头时被 removeAllRanges 打断，丢开头 1-3 个字母）
+                const inPlace = trySyncPlainTextInPlace(td, committed);
+                const offNow = caretSourceOffset(td);
+                const resolvedCaret = resolveCompositionEndCaret({
+                        startCaret: compStartCaret,
+                        currentCaret: offNow,
+                        lastCaret: st.lastCaret,
+                        committed,
+                        fullSource: projectSource(td),
+                });
+                st.lastCaret = resolvedCaret;
+                if (inPlace) {
+                        if (offNow != null && resolvedCaret > offNow) {
+                                placeSuppressed(td, st, resolvedCaret);
+                        }
+                } else {
+                        scheduleRebuild(td, st, false); // compEnd 派发过程会重置选区，快照不可信
+                }
+                // 问题1：拼字结束通知宿主（render.ts 在连续输入保护窗口内只投影进内存、延迟落盘）
                 notifyInput(td, st);
         });
         /** composing 卡死自愈：安卓 IME 中断（切键盘/联想面板点击）时 compositionend 不派发，
          *  composing 标志永远为 true → 所有检测永久冻结 → 输入的 **加粗** 永不渲染。
-         *  实锤信号：composing=true 时却收到了【非拼字类】input（insertText/delete 等），
+         *  实锤信号：composing=true 且 event.isComposing !== true，却收到了明确的【非拼字类】input，
          *  说明 composition 实际已结束 —— 复位标志并补一次重建 */
         const healStuckComposing = (ie: InputEvent): boolean => {
                 if (!st.composing) return false;
-                if (ie.inputType === 'insertCompositionText' || ie.inputType === 'deleteCompositionText' || ie.inputType === 'insertFromComposition') return false;
+                if (ie.isComposing === true) return false;
+                const it = ie.inputType ?? '';
+                if (!it || /composition/i.test(it)) return false;
+                if (!EXPLICIT_NON_COMPOSITION_INPUT_TYPES.has(it)) return false;
                 st.composing = false;
+                if (st.compTimer) { window.clearTimeout(st.compTimer); st.compTimer = null; }
                 scheduleRebuild(td, st);
                 return true;
         };
@@ -1315,6 +1588,15 @@ export function attachWysiwyg(td: HTMLElement, ctx: WysiwygCtx): void {
         td.addEventListener('beforeinput', (e) => {
                 if (!isWysiwyg(td)) return;
                 const ie = e;
+                st.lastTypingAt = Date.now();
+                // 补漏：漏收 compositionstart 或 compTimer 超时后，只要事件自身声明正在合成即重新置位，
+                // 绝不在拼字途中走 programEdit / rebuild
+                if (!st.composing && (ie.isComposing === true || ie.inputType === 'insertCompositionText')) {
+                        st.composing = true;
+                        if (st.compStartCaret == null) st.compStartCaret = caretSourceOffset(td) ?? st.lastCaret;
+                        armCompTimer();
+                        return;
+                }
                 if (st.composing) {
                         healStuckComposing(ie);
                         if (st.composing) return;
@@ -1530,6 +1812,16 @@ export function attachWysiwyg(td: HTMLElement, ctx: WysiwygCtx): void {
         td.addEventListener('input', (e) => {
                 if (!isWysiwyg(td)) return;
                 const ie = e as InputEvent;
+                st.lastTypingAt = Date.now();
+                if (!st.composing && (ie.isComposing === true || ie.inputType === 'insertCompositionText')) {
+                        st.composing = true;
+                        if (st.compStartCaret == null) st.compStartCaret = st.lastCaret;
+                        armCompTimer();
+                        if ((ie.inputType ?? '').startsWith('delete')) pendingCollapse = 'del';
+                        const offNow = caretSourceOffset(td);
+                        if (offNow != null) st.lastCaret = offNow;
+                        return;
+                }
                 if (st.composing) {
                         healStuckComposing(ie);
                         if (st.composing) {
@@ -1606,17 +1898,24 @@ export function attachWysiwyg(td: HTMLElement, ctx: WysiwygCtx): void {
                         // 或段边界（块标记之后/之前），块的"完整且光标不在内"状态已变 → 重建
                         //（否则前一个刚输入完的块保持源码不渲染——用户要求瞬时渲染）
                         const off = caretSourceOffset(td);
-                        if (off == null) { scheduleRebuild(td, st); return; }
+                        if (off == null) {
+                                if (!trySyncPlainTextInPlace(td, ie.data)) scheduleRebuild(td, st);
+                                notifyInput(td, st);
+                                return;
+                        }
                         const seg = segAtOffset(td, off);
                         if (!seg) {
-                                // 光标越过了段的旧边界（段尾刚打进来一个字，data-e 还没更新）：同上，先投影再重建
+                                // 光标越过了段的旧边界（段尾刚打进来一个字，data-e 还没更新）：
+                                // 先尝试纯文本原地同步偏移（避免搜狗等以 insertText 提交时整格清空重建打断下一串）
+                                if (!trySyncPlainTextInPlace(td, ie.data)) scheduleRebuild(td, st);
                                 notifyInput(td, st);
-                                scheduleRebuild(td, st);
                                 return;
                         }
                         const s = parseInt(seg.dataset.s ?? '0', 10);
                         const e2 = parseInt(seg.dataset.e ?? '0', 10);
-                        if (off <= s || off >= e2) scheduleRebuild(td, st);
+                        if (off <= s || off >= e2) {
+                                if (!trySyncPlainTextInPlace(td, ie.data)) scheduleRebuild(td, st);
+                        }
                         // 光标在段内容区内（s < off < e）：DOM 即最新源码，投影无损失，无需重建
                         // 问题1：无论是否重建都通知宿主落盘（每打一个字符存一次）
                         notifyInput(td, st);
@@ -1741,7 +2040,8 @@ export function attachWysiwyg(td: HTMLElement, ctx: WysiwygCtx): void {
         td.addEventListener('paste', (e) => {
                 if (!isWysiwyg(td) || st.composing) return;
                 e.preventDefault();
-                const text = e.clipboardData?.getData('text/plain') ?? '';
+                const cd = e.clipboardData;
+                const text = cd?.getData('text/plain') ?? '';
                 // markdown 表格 → 网格覆盖粘贴（本格=左上角，越界吞掉；网格写入归 render.ts 闭包）
                 const mdRows = ctx.onMdGridPaste ? parseMarkdownTable(text) : null;
                 if (mdRows) {
@@ -1751,6 +2051,17 @@ export function attachWysiwyg(td: HTMLElement, ctx: WysiwygCtx): void {
                                 ctx.onMdGridPaste(r0, c0, mdRows);
                                 return;
                         }
+                }
+                // 2026-12-16：带格式的文字（本插件格内复制/剪切来的，或从别的软件复制的富文本）
+                // → 转成单元格源码片段，加粗等格式保留。图片/内部链接/待办等渲染后会变形的内容
+                // 改按「源码原文」还原；没有可用标签时仍按纯文本插入
+                const vtSrc = cd?.getData(VTABLE_SRC_MIME) ?? '';
+                const htmlPiece = htmlToSourcePiece(cd?.getData('text/html') ?? '');
+                const distorted = /<(img|input|a)[\s>]/i.test(htmlPiece);
+                const piece = distorted ? (vtSrc || htmlPiece) : (htmlPiece || vtSrc);
+                if (piece) {
+                        programEdit(td, st, null, null, piece);
+                        return;
                 }
                 if (text) programEdit(td, st, null, null, text);
         }, true); // capture：先于 render.ts 的既有 paste handler
@@ -1786,6 +2097,9 @@ function onSelectionChange(td: HTMLElement, st: TdState): void {
 
         const off = caretSourceOffset(td);
         if (off != null) st.lastCaret = off;
+        // 搜狗等外挂输入法可能未派发 compositionstart，但刚收到 Process/229 按键：
+        // 此处只更新 lastCaret，不得改动锚点 DOM、触发 hug/离开段 rebuild 或调 removeAllRanges。
+        if (isImeKeyPending(td)) return;
         // 重入保护：rebuild/programEdit 重写 DOM 会引发连锁 selectionchange，
         // 同步流程中本函数不得再入（placeSuppressed 的 suppress 只覆盖异步窗口）
         if (st.editing) return;
@@ -1821,7 +2135,9 @@ function onSelectionChange(td: HTMLElement, st: TdState): void {
         // hug 走远恢复（2026-11-08）：曾贴邻揭示的段已不再贴邻 → rebuild 渲染回去
         //（图片 L 拖柄等随渲染态回来的东西一并恢复；这里 rebuild 后 hug 段全部还原，
         //  光标由 rebuild 重放，新落点贴邻的段由下方常规路径重新揭示）
-        if (expireHugged(td, st, adj, off)) return;
+        if (expireHugged(td, st, adj, off)) {
+                return;
+        }
 
         // 离开上次源码段 → 全格重建（该段渲染，其余跟随最新源码）。
         // 仅【换段】算离开：段边界（s/e）是合法停留位置（rebuild 光标重放的常态），
@@ -2080,7 +2396,98 @@ export function arrowIntoSegTail(left: boolean, extend: boolean): boolean {
         return true;
 }
 
-let rebuildQueued = false;
+/** 明确表示 composition 已结束的非拼字 inputType 白名单（供 healStuckComposing 保守自愈用，
+ *  避免空串 / 未知或 IME 变体 inputType 在拼字途中误清 composing 并触发重建） */
+const EXPLICIT_NON_COMPOSITION_INPUT_TYPES = new Set([
+        'insertText',
+        'deleteContentBackward',
+        'deleteContentForward',
+        'deleteByCut',
+        'deleteByDrag',
+        'insertParagraph',
+        'insertLineBreak',
+        'insertFromPaste',
+        'historyUndo',
+        'historyRedo',
+]);
+
+/** 判断本次 compositionend 的纯文本提交是否可以原地同步段元数据，避免清空 td DOM / 重置选区。
+ *  仅在无待折叠假行、无换行/语法字符、且现有 DOM 结构与重解析结果严格一致时返回 true。 */
+export function canSyncPlainTextInPlace(
+        committedData: string,
+        fullSrc: string,
+        hasPendingCollapse: boolean,
+): boolean {
+        if (hasPendingCollapse) return false;
+        if (/[\r\n]/.test(committedData) || SYNTAX_INPUT_RE.test(committedData)) return false;
+        if (/[\r\n]/.test(fullSrc)) return false;
+        return true;
+}
+
+/** 返回 null 表示已成功原地同步；否则返回跳过原地同步的具体原因（供诊断日志定位） */
+function trySyncPlainTextInPlaceReason(td: HTMLElement, committedData: string): string | null {
+        const src = projectSource(td);
+        if (pendingCollapse != null) return 'pendingCollapse';
+        if (/[\r\n]/.test(committedData)) return 'committedNL';
+        if (SYNTAX_INPUT_RE.test(committedData)) return 'committedSyntax';
+        if (/[\r\n]/.test(src)) return 'srcNL';
+        if (!canSyncPlainTextInPlace(committedData, src, false)) return 'cannotSync';
+        // 空格子刚打入纯文本：保留单一裸 Text 节点，不打断连续中文输入
+        if (td.childNodes.length === 1 && td.firstChild?.nodeType === Node.TEXT_NODE) {
+                if (SYNTAX_INPUT_RE.test(src)) return 'bareTextSyntax';
+                if (/<br/i.test(src)) return 'bareTextBr';
+                return null;
+        }
+        // 允许规范的 .vt-seg 与重放换行 br[data-vt-br="1"] 子节点序列（含可选末尾空锚点段），
+        // 多行单元格连续打中文同样不清空 DOM、不重置选区；含游离节点时仍走 rebuild。
+        const segNodes: HTMLElement[] = [];
+        let tailAnchor: HTMLElement | null = null;
+        for (const n of Array.from(td.childNodes)) {
+                if (!n || !n.instanceOf(HTMLElement)) return `nonEl:${n?.nodeType}`;
+                if (n.instanceOf(HTMLBRElement) && n.dataset.vtBr === '1') {
+                        segNodes.push(n);
+                        continue;
+                }
+                if (!n.classList.contains(SEG_CLS)) return `nonSeg:${n.tagName}`;
+                if (n.dataset.src === '' && n.dataset.kind === 'text' && n === td.lastChild) {
+                        tailAnchor = n;
+                } else {
+                        segNodes.push(n);
+                }
+        }
+        const parsed = parseSegments(src);
+        if (parsed.length !== segNodes.length) return `segCount:${parsed.length}!=${segNodes.length}`;
+        for (let i = 0; i < parsed.length; i++) {
+                const seg = parsed[i];
+                const el = segNodes[i];
+                if (seg.kind === 'br') {
+                        if (!el.instanceOf(HTMLBRElement) || el.dataset.vtBr !== '1') return `brMismatch:${i}`;
+                        continue;
+                }
+                if ((el.dataset.kind ?? '') !== seg.kind) return `kindMismatch:${i}:${el.dataset.kind}!=${seg.kind}`;
+                if (seg.kind !== 'text' && (el.dataset.src ?? '') !== seg.raw) return `srcMismatch:${i}`;
+                if (seg.kind === 'text' && el.dataset.view !== 'src') return `viewMismatch:${i}`;
+        }
+        for (let i = 0; i < parsed.length; i++) {
+                const seg = parsed[i];
+                if (seg.kind === 'br') continue;
+                const el = segNodes[i];
+                el.dataset.s = String(seg.start);
+                el.dataset.e = String(seg.end);
+                if (seg.kind === 'text') el.dataset.src = seg.raw;
+        }
+        if (tailAnchor) {
+                tailAnchor.dataset.s = String(src.length);
+                tailAnchor.dataset.e = String(src.length);
+        }
+        return null;
+}
+
+/** 尝试在 compositionend / plain insertText 后原地同步 .vt-seg 偏移元数据（不清空 td、不动 Selection）；
+ *  返回 true = 已处理可跳过 rebuild；false = 需走常规 scheduleRebuild。 */
+function trySyncPlainTextInPlace(td: HTMLElement, committedData: string): boolean {
+        return trySyncPlainTextInPlaceReason(td, committedData) === null;
+}
 // 假行折叠（全平台）：内核在"删光一行文字"后会补尾占位 <br>，多出一条假行。
 // 'del'：仅"文字删完一整行"（删前光标行有字、现在没字）才清占位（keydown 快照判定）。
 // 'enter'：仅 HS（横向拉长）模式——用户实测 HS 下 Enter 出假行，OL/RC 两模式正常不折叠；
@@ -2184,6 +2591,23 @@ function settleCaretAfterEdit(td: HTMLElement, st: TdState, caretAt: number | nu
         }
 }
 
+function scheduleDeferredRebuild(td: HTMLElement, st: TdState): void {
+        if (st.deferredRebuildTimer) window.clearTimeout(st.deferredRebuildTimer);
+        const remaining = st.imePending && st.lastImeKeyAt != null
+                ? Math.max(120, IME_PENDING_MS - (Date.now() - st.lastImeKeyAt))
+                : 120;
+        st.deferredRebuildTimer = window.setTimeout(() => {
+                st.deferredRebuildTimer = null;
+                if (!isWysiwyg(td) || !td.isConnected) return;
+                if (st.composing || isImeKeyPending(td)) {
+                        scheduleDeferredRebuild(td, st);
+                        return;
+                }
+                rebuild(td, st, caretSourceOffset(td) ?? st.queuedCaret);
+                notifyInput(td, st);
+        }, remaining);
+}
+
 function scheduleRebuild(td: HTMLElement, st: TdState, trustSnapshot = true, caretOverride?: number): void {
         // 光标快照必须在【事件时刻】定格——此刻选区刚被输入更新、尚未被浏览器重置。
         // 实测：compEnd 之后到定时器执行之间，浏览器会把选区重置回上次位置，
@@ -2191,7 +2615,7 @@ function scheduleRebuild(td: HTMLElement, st: TdState, trustSnapshot = true, car
         // compEnd 源更特殊：重置发生在其派发过程中，快照本身就不可信 → 用 lastCaret
         //（input 拼字冻结分支持续跟踪，是 compEnd 前最后的正确值）
         const snap = caretOverride ?? (trustSnapshot ? (caretSourceOffset(td) ?? st.lastCaret) : st.lastCaret);
-        if (rebuildQueued) {
+        if (st.rebuildQueued) {
                 // 已有重建排队时【不能裸丢】后续快照：同时按多键/快速连打时，多个输入事件
                 // 挤在同一帧，只有首字符的快照幸存 → rebuild 用旧快照恢复光标（滞后 1~N 位）
                 // → 后续字符被浏览器原生插入到滞后点 → 字符乱序（"新打的字跑到光标前"）。
@@ -2199,15 +2623,28 @@ function scheduleRebuild(td: HTMLElement, st: TdState, trustSnapshot = true, car
                 st.queuedCaret = snap;
                 return;
         }
-        rebuildQueued = true;
+        st.rebuildQueued = true;
         st.queuedCaret = snap;
         window.setTimeout(() => {
-                rebuildQueued = false;
+                st.rebuildQueued = false;
                 // 格已被重渲染摘除：没有可重建的东西，更不能再去动文档选区（新格的光标刚放好）
-                if (!isWysiwyg(td) || !td.isConnected) return;
-                // 安卓 IME 连续输入：compositionend 排队的重建执行时下一个 composition 可能已开始，
-                // 此时重写 DOM 会摧毁拼字会话（光标乱跳/文本错乱）——放弃本次，compositionend 会再排
-                if (st.composing) return;
+                if (!isWysiwyg(td) || !td.isConnected) {
+                        return;
+                }
+                // 安卓/Windows IME 连续输入：compositionend 排队的重建执行时下一个 composition 可能已开始，
+                // 或搜狗等外挂输入法已收到 Process/229 按键（尚未派发 compositionstart）——
+                // 此时重写 DOM 会摧毁拼字会话（吞开头 1-3 字母/固化首字母），延后到停顿后再重建
+                if (st.composing) {
+                        return;
+                }
+                if (isImeKeyPending(td)) {
+                        scheduleDeferredRebuild(td, st);
+                        return;
+                }
+                if (st.deferredRebuildTimer) {
+                        window.clearTimeout(st.deferredRebuildTimer);
+                        st.deferredRebuildTimer = null;
+                }
                 rebuild(td, st, st.queuedCaret);
                 // 问题1：重建完成（字符已进段源码）后通知宿主落盘——语法字符/删除/Enter 等
                 // 走重建路径的输入同样"每打一个字符存一次"
@@ -2339,6 +2776,15 @@ export const detachedKeySink: { push: (e: KeyboardEvent) => boolean } = { push: 
 /** 焦点恢复空窗的按键补发（render.installFocusNet 截留的键，焦点回到格子后逐个补上）。
  *  走 programEdit（投影 → 改源码 → 重建 → 光标落位）：不依赖 beforeinput 接管链的快照时序，
  *  每键独立成步；任一环失效（格已不是编辑态 / 选区不在格内）即停，不硬补。 */
+/** 把 imeSink 承接到的整段中文/上屏文本一次性原子插入活动格（避免逐字多次 rebuild 与撤销栈碎片） */
+export function insertCommittedText(td: HTMLElement, text: string): boolean {
+        if (!text) return false;
+        const st = tdStates.get(td);
+        if (!st || !isWysiwyg(td) || st.editing || st.composing) return false;
+        programEdit(td, st, null, null, text);
+        return true;
+}
+
 export function replayKeys(td: HTMLElement, keys: string[]): void {
         const st = tdStates.get(td);
         if (!st || !isWysiwyg(td)) return;
@@ -2382,19 +2828,88 @@ export function replayKeys(td: HTMLElement, keys: string[]): void {
         }
 }
 
-/** 复制/剪切：输出选区覆盖的源码文本；剪切再程序化删除 */
+/** Vtable 格内复制/剪切时随剪贴板附带的「源码原文」类型（粘贴时用于图片/内部链接等会变形的内容，见 paste 处理） */
+export const VTABLE_SRC_MIME = 'application/x-vtable-source';
+
+/** 选区对应的带格式网页文本（仅作宿主不允许借浏览器复制时的兜底）：克隆选区内容，
+ *  只保留结构标签与链接/图片地址，剥掉本插件的内部属性（class、data-*、style、contenteditable…） */
+function selectedHtml(range: Range): string {
+        const box = createDiv();
+        box.appendChild(range.cloneContents());
+        for (const el of Array.from(box.querySelectorAll('*'))) {
+                for (const attr of Array.from(el.attributes)) {
+                        const keep = (el.tagName === 'A' && attr.name === 'href')
+                                || (el.tagName === 'IMG' && (attr.name === 'src' || attr.name === 'alt'));
+                        if (!keep) el.removeAttribute(attr.name);
+                }
+        }
+        return box.innerHTML;
+}
+
+/** 剪贴板里的网页文本 → 单元格源码片段（2026-12-16：粘贴保留加粗等格式）。
+ *  解析即剥除脚本类活动元素（parseTrustedHtml），再剥掉样式类属性与内部标记
+ *  （class/id/style/事件/data-*…，只留链接地址与图片地址/替代文字）、注释、零宽占位；
+ *  块级容器压平成「内容 + 换行」，没有任何属性的空壳 span 拆掉。
+ *  不含任何标签（纯文字套壳）或含表格 → 返回空串，按纯文本走原路径（表格粘贴另有专门逻辑） */
+export function htmlToSourcePiece(html: string): string {
+        if (!html || !/<[a-z][^>]*>/i.test(html) || /<table[\s>]/i.test(html)) return '';
+        const body = parseTrustedHtml(html);
+        body.querySelectorAll('style, link, meta, title').forEach((n) => n.remove());
+        const stripComments = (node: Node): void => {
+                for (const child of Array.from(node.childNodes)) {
+                        if (child.nodeType === Node.COMMENT_NODE) child.remove();
+                        else stripComments(child);
+                }
+        };
+        stripComments(body);
+        for (const el of Array.from(body.querySelectorAll('*'))) {
+                for (const attr of Array.from(el.attributes)) {
+                        const keep = (el.tagName === 'A' && attr.name === 'href')
+                                || (el.tagName === 'IMG' && (attr.name === 'src' || attr.name === 'alt'));
+                        if (!keep) el.removeAttribute(attr.name);
+                }
+        }
+        for (let round = 0; round < 8; round++) {
+                const blocks = Array.from(body.querySelectorAll('div, p, ul, ol, li, h1, h2, h3, h4, h5, h6, blockquote, pre'));
+                if (!blocks.length) break;
+                for (const el of blocks) el.replaceWith(...Array.from(el.childNodes), createEl('br'));
+        }
+        for (const el of Array.from(body.querySelectorAll('span'))) {
+                if (!el.attributes.length) el.replaceWith(...Array.from(el.childNodes));
+        }
+        return body.innerHTML.replace(/[\u200B\uFEFF]/g, '').trim();
+}
+
+/** 复制/剪切（2026-12-16 重做：用户报「复制带格式的文字粘出来是纯文本」「剪贴板里是整段」，并要求接系统复制粘贴）。
+ *  过去本插件自己往剪贴板写「源码形态的纯文本」——格式全丢；盖住整个格式段时连标签一起进了剪贴板。
+ *  现在剪贴板交给浏览器原生生成（纯文本 + 带格式网页文本，局部选区也会正确包上外层格式标签）。
+ *  不冒泡（宿主与编辑器自己还有复制监听，会另写一份纯文本把格式盖掉），但不阻止默认行为。 */
 function handleCopyCut(td: HTMLElement, st: TdState, e: ClipboardEvent, type: 'copy' | 'cut'): void {
         if (!isWysiwyg(td) || st.composing) return;
         const sel = window.getSelection();
         if (!sel || sel.rangeCount === 0) return;
         const range = sel.getRangeAt(0);
         if (range.collapsed || !td.contains(range.startContainer)) return;
+        e.stopPropagation();
         const rng = selectionSourceRange(td);
         if (!rng) return;
-        const src = projectSource(td);
-        const text = src.slice(rng.a, rng.b);
-        e.clipboardData?.setData('text/plain', text);
+        if (type === 'copy') {
+                // 另附「源码原文」类型：图片、内部链接、待办等渲染后会变形的内容，
+                // 粘贴到别的格时按它原样还原（见 paste 处理）；其余文本与带格式网页文本由浏览器原生写入
+                try { e.clipboardData?.setData(VTABLE_SRC_MIME, projectSource(td).slice(rng.a, rng.b)); } catch { /* 宿主不支持自定义类型：忽略 */ }
+                return;
+        }
+        // 剪切：删除仍由本插件在源码层完成（浏览器原生剪切会直接删渲染内容，绕开源码造成标签错位）；
+        // 剪贴板同样交浏览器原生生成——此刻选区还在，借一次复制（不落盘），之后再删
         e.preventDefault();
-        e.stopPropagation();
-        if (type === 'cut') programEdit(td, st, rng.a, rng.b, '');
+        let copied = false;
+        try { copied = compatExecCommand(document, 'copy'); } catch { copied = false; }
+        if (!copied) {
+                // 宿主不允许借浏览器复制时兜底：自己写显示文字（尽力带格式）
+                const cd = e.clipboardData;
+                const html = selectedHtml(range);
+                try { cd?.setData('text/plain', sel.toString() || projectSource(td).slice(rng.a, rng.b)); } catch { /* 忽略 */ }
+                if (html) { try { cd?.setData('text/html', html); } catch { /* 忽略 */ } }
+        }
+        programEdit(td, st, rng.a, rng.b, '');
 }

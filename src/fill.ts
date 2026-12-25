@@ -340,8 +340,11 @@ const triPathD = (size: number): string => {
 
 /** 命中圈外扩量（px）：可见三角四周的隐形可点带 */
 const HIT_PAD = 4;
+/** 柄的右/下方向命中外扩（px）。2026-12-22 用户：填充柄拖拽范围太小，把不可见范围调大、按钮大小不变。
+ *  只朝格子外侧的右下方扩大——朝格内的斜边方向与行列把手所在的上/左方向保持原样，不抢格内点击、不压行列拖动 */
+const HANDLE_OUT_PAD = 14;
 
-const mkTri = (size: number): [HTMLElement, HTMLElement] => {
+const mkTri = (size: number, outPad: number = HIT_PAD): [HTMLElement, HTMLElement] => {
         // 兄弟双层（绝不能嵌套：hit 的 clip 会把 draw 一起裁掉——实机只剩月牙点的根因）：
         // - hit：透明命中层，polygon=可见三角外扩一圈（右边/底边外扩 e、斜边沿法向外扩）；
         // - draw：可见小三角，同一条 path 做 clip 与背景；pointer-events:none，命中由 hit 承担
@@ -352,13 +355,14 @@ const mkTri = (size: number): [HTMLElement, HTMLElement] => {
         hit.style.position = `absolute`;
         hit.style.left = `0`;
         hit.style.top = `0`;
-        hit.style.width = `${size + 2 * e}px`;
-        hit.style.height = `${size + 2 * e}px`;
+        // 右/下边界外扩到 size+outPad（默认与四周外扩量相同）；斜边方向仍按 e
+        hit.style.width = `${size + e + Math.max(e, outPad)}px`;
+        hit.style.height = `${size + e + Math.max(e, outPad)}px`;
         // pointer-events 是继承属性：壳为 none 时必须显式 auto，否则 hit 继承 none 永不命中
         hit.style.pointerEvents = `auto`;
         // 命中区=可见三角向外膨胀 e：右边/底边外移到 size+e，斜边向左上平移（远离直角顶点）
         // 至 x+y=size-e·√2；polygon 五点（斜边与盒相交处截断），draw 三角完整包含+外圈
-        const s2 = size + e;
+        const s2 = size + Math.max(e, outPad);
         const t = Math.max(0, size - e * 1.414);
         hit.style.clipPath = `polygon(${s2}px 0, ${s2}px ${s2}px, 0 ${s2}px, 0 ${t}px, ${t}px 0)`;
         const draw = createDiv();
@@ -430,7 +434,7 @@ export class FillHandle {
                         document.body.querySelectorAll('.' + cls).forEach(n => n.remove());
                 }
                 this.el = mkDiv('vt-fill-handle', document.body);
-                const [hHit, hDraw] = mkTri(HANDLE_SIZE);
+                const [hHit, hDraw] = mkTri(HANDLE_SIZE, HANDLE_OUT_PAD);
                 this.el.appendChild(hHit);
                 this.el.appendChild(hDraw);
                 this.el.style.display = `none`;
@@ -468,9 +472,14 @@ export class FillHandle {
                 window.cancelAnimationFrame(this.rafId);
                 this.anchor = null;
                 this.drag = null;
-                this.menuState = null;
                 this.el.remove();
                 this.dots.remove();
+                // 2026-12-21 用户报「递增/递减选择框弹一下就没了（仅移动端）」：松手后弹框，而这次
+                // 填充已触发重渲染——宿主换了新容器时表格重建，本实例因锚点格被换掉而销毁，旧实现
+                // 连正开着的选择框一起摘掉。选择框还开着就保留（它的数据闭包仍有效）：
+                // 点外部 / Esc 正常关闭时再自清（见 closeMenu）
+                if (this.menuState && this.menu.style.display !== 'none') return;
+                this.menuState = null;
                 this.menu.remove();
                 document.removeEventListener('scroll', this.onScroll, true);
                 window.removeEventListener('resize', this.onScroll);
@@ -814,5 +823,11 @@ export class FillHandle {
                 this.menuState = null;
                 this.menu.style.display = `none`;
                 emptyEl(this.menu);
+                // 实例早已销毁、选择框是销毁时特意留下的：关闭时把节点和关闭用的监听一并清掉
+                if (this.disposed) {
+                        this.menu.remove();
+                        document.removeEventListener('pointerdown', this.onDocPointerDown, true);
+                        document.removeEventListener('keydown', this.onKeyDown, true);
+                }
         }
 }

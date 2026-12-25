@@ -2122,17 +2122,18 @@ var triPathD = (size) => {
   return `M${size - k},${k} Q${size},0 ${size},${r} L${size},${size - r} Q${size},${size} ${size - r},${size} L${r},${size} Q0,${size} ${k},${size - k} Z`;
 };
 var HIT_PAD = 4;
-var mkTri = (size) => {
+var HANDLE_OUT_PAD = 14;
+var mkTri = (size, outPad = HIT_PAD) => {
   const e = HIT_PAD;
   const hit = createDiv();
   hit.className = "vt-fill-tri-hit";
   hit.style.position = `absolute`;
   hit.style.left = `0`;
   hit.style.top = `0`;
-  hit.style.width = `${size + 2 * e}px`;
-  hit.style.height = `${size + 2 * e}px`;
+  hit.style.width = `${size + e + Math.max(e, outPad)}px`;
+  hit.style.height = `${size + e + Math.max(e, outPad)}px`;
   hit.style.pointerEvents = `auto`;
-  const s2 = size + e;
+  const s2 = size + Math.max(e, outPad);
   const t2 = Math.max(0, size - e * 1.414);
   hit.style.clipPath = `polygon(${s2}px 0, ${s2}px ${s2}px, 0 ${s2}px, 0 ${t2}px, ${t2}px 0)`;
   const draw = createDiv();
@@ -2186,7 +2187,7 @@ var FillHandle = class {
       document.body.querySelectorAll("." + cls).forEach((n) => n.remove());
     }
     this.el = mkDiv("vt-fill-handle", document.body);
-    const [hHit, hDraw] = mkTri(HANDLE_SIZE);
+    const [hHit, hDraw] = mkTri(HANDLE_SIZE, HANDLE_OUT_PAD);
     this.el.appendChild(hHit);
     this.el.appendChild(hDraw);
     this.el.style.display = `none`;
@@ -2221,9 +2222,11 @@ var FillHandle = class {
     window.cancelAnimationFrame(this.rafId);
     this.anchor = null;
     this.drag = null;
-    this.menuState = null;
     this.el.remove();
     this.dots.remove();
+    if (this.menuState && this.menu.style.display !== "none")
+      return;
+    this.menuState = null;
     this.menu.remove();
     document.removeEventListener("scroll", this.onScroll, true);
     window.removeEventListener("resize", this.onScroll);
@@ -2555,6 +2558,11 @@ var FillHandle = class {
     this.menuState = null;
     this.menu.style.display = `none`;
     emptyEl(this.menu);
+    if (this.disposed) {
+      this.menu.remove();
+      document.removeEventListener("pointerdown", this.onDocPointerDown, true);
+      document.removeEventListener("keydown", this.onKeyDown, true);
+    }
   }
 };
 
@@ -3719,8 +3727,42 @@ var SEG_CLS = "vt-seg";
 function isWysiwyg(td) {
   return td.dataset.vtWysiwyg === "1";
 }
+var COMP_END_GRACE_MS = 600;
+var IME_PENDING_MS = 1200;
+var TYPING_IDLE_MS = 800;
+var MODIFIER_KEYS = /* @__PURE__ */ new Set(["Shift", "Control", "Alt", "Meta", "CapsLock", "NumLock", "ScrollLock"]);
+function isImeKeyEvent(e) {
+  if (e.isComposing === true)
+    return true;
+  if (e.key === "Process" || e.key === "Dead")
+    return true;
+  return (compatKeyCode(e) || 0) === 229;
+}
 function isComposingCell(td) {
   return tdStates.get(td)?.composing === true;
+}
+function isImeKeyPending(td, pendingMs = IME_PENDING_MS) {
+  const st = tdStates.get(td);
+  if (!st || !st.imePending || st.lastImeKeyAt == null)
+    return false;
+  if (Date.now() - st.lastImeKeyAt < pendingMs)
+    return true;
+  st.imePending = false;
+  st.lastImeKeyAt = void 0;
+  return false;
+}
+function isImeBusyCell(td) {
+  return isComposingCell(td) || isImeKeyPending(td);
+}
+function isInCompositionGrace(td, graceMs = COMP_END_GRACE_MS) {
+  const st = tdStates.get(td);
+  if (!st)
+    return false;
+  if (st.composing)
+    return true;
+  if (isImeKeyPending(td))
+    return true;
+  return st.lastCompEndAt != null && Date.now() - st.lastCompEndAt < graceMs;
 }
 function enterWysiwyg(td, src, ctx) {
   td.dataset.vtWysiwyg = "1";
@@ -3744,6 +3786,61 @@ function enterWysiwyg(td, src, ctx) {
     tail.textContent = lastIsBr ? "\u200B" : "\xA0";
     td.appendChild(tail);
   }
+}
+function isStrictComposingWithin(root) {
+  for (const td of root.querySelectorAll("td")) {
+    if (isComposingCell(td))
+      return true;
+  }
+  return false;
+}
+function isComposingWithin(root) {
+  for (const td of root.querySelectorAll("td")) {
+    if (isInCompositionGrace(td))
+      return true;
+    const st = tdStates.get(td);
+    if (st && st.compTimer != null)
+      return true;
+  }
+  return false;
+}
+function isTypingActiveWithin(root, idleMs = TYPING_IDLE_MS) {
+  const now = Date.now();
+  for (const td of root.querySelectorAll("td")) {
+    if (isInCompositionGrace(td))
+      return true;
+    const st = tdStates.get(td);
+    if (!st)
+      continue;
+    if (st.compTimer != null)
+      return true;
+    if (st.lastTypingAt != null && now - st.lastTypingAt < idleMs)
+      return true;
+  }
+  return false;
+}
+function getDeferDelayMs(root, minIdleMs) {
+  const now = Date.now();
+  let wait = minIdleMs;
+  for (const td of root.querySelectorAll("td")) {
+    const st = tdStates.get(td);
+    if (!st)
+      continue;
+    if (st.composing || st.compTimer != null) {
+      wait = Math.max(wait, IME_PENDING_MS);
+      continue;
+    }
+    if (st.imePending && st.lastImeKeyAt != null) {
+      wait = Math.max(wait, IME_PENDING_MS - (now - st.lastImeKeyAt));
+    }
+    if (st.lastCompEndAt != null) {
+      wait = Math.max(wait, COMP_END_GRACE_MS - (now - st.lastCompEndAt));
+    }
+    if (st.lastTypingAt != null) {
+      wait = Math.max(wait, TYPING_IDLE_MS - (now - st.lastTypingAt));
+    }
+  }
+  return Math.max(minIdleMs, Math.ceil(wait));
 }
 function exitWysiwyg(td) {
   delete td.dataset.vtWysiwyg;
@@ -4129,6 +4226,50 @@ function srcOffsetWithin(el, target, offset) {
   }
   return acc;
 }
+function anchorSourceOffsetWithin(el, target, offset) {
+  const stripPlaceholder = (s) => s.replace(/[\u200B\u00A0]/g, "");
+  if (target === el) {
+    let accSelf = 0;
+    const kids = Array.from(el.childNodes);
+    for (let i = 0; i < Math.min(offset, kids.length); i++) {
+      const n = kids[i];
+      if (n.nodeType === Node.TEXT_NODE)
+        accSelf += stripPlaceholder(n.textContent ?? "").length;
+      else if (n.instanceOf(HTMLBRElement))
+        accSelf += 4;
+      else
+        accSelf += stripPlaceholder(looseNodeSource(n)).length;
+    }
+    return accSelf;
+  }
+  let acc = 0;
+  for (const n of Array.from(el.childNodes)) {
+    if (n === target) {
+      if (n.nodeType === Node.TEXT_NODE) {
+        return acc + stripPlaceholder((n.textContent ?? "").slice(0, offset)).length;
+      }
+      if (n.instanceOf(HTMLBRElement))
+        return acc + (offset > 0 ? 4 : 0);
+      const inner = Array.from(n.childNodes).slice(0, offset).map(looseNodeSource).join("");
+      return acc + stripPlaceholder(inner).length;
+    }
+    if (n.nodeType === Node.TEXT_NODE)
+      acc += stripPlaceholder(n.textContent ?? "").length;
+    else if (n.instanceOf(HTMLBRElement))
+      acc += 4;
+    else
+      acc += stripPlaceholder(looseNodeSource(n)).length;
+  }
+  return acc;
+}
+function resolveCompositionEndCaret(opts) {
+  const best = opts.currentCaret ?? opts.lastCaret;
+  const { startCaret, committed, fullSource } = opts;
+  if (startCaret != null && committed.length > 0 && best <= startCaret && fullSource.slice(startCaret, startCaret + committed.length) === committed) {
+    return startCaret + committed.length;
+  }
+  return best;
+}
 function looseOffsetAt(td, idx) {
   let acc = 0;
   const childNodes = Array.from(td.childNodes);
@@ -4189,12 +4330,20 @@ function caretSourceOffset(td) {
   }
   const s = parseInt(loc.el.dataset.s ?? "0", 10);
   if (loc.el.dataset.view === "src") {
-    if (loc.el.dataset.src === "" && loc.el.classList.contains(SEG_CLS))
-      return s;
+    if (loc.el.dataset.src === "" && loc.el.classList.contains(SEG_CLS)) {
+      const real = srcTextOf(loc.el);
+      if (!real)
+        return s;
+      if (loc.where === "front")
+        return s;
+      if (loc.where === "back")
+        return s + (range.startContainer === td ? real.length : loc.innerF);
+      return s + anchorSourceOffsetWithin(loc.el, range.startContainer, range.startOffset);
+    }
     if (loc.where === "front")
       return s;
     if (loc.where === "back")
-      return s + loc.innerF;
+      return s + (range.startContainer === td ? srcTextOf(loc.el).length : loc.innerF);
     return s + loc.innerF;
   }
   const raw = loc.el.dataset.src ?? "";
@@ -4260,6 +4409,11 @@ function rangeOffset(td, node, offset, snapToText = false) {
     const prefix = segPrefix(host);
     const contentLen = Math.max(0, raw.length - prefix - segSuffix(host));
     return s + prefix + Math.min(f, contentLen);
+  }
+  if (node.nodeType === Node.TEXT_NODE && node.parentElement === td) {
+    const idx = Array.from(td.childNodes).indexOf(node);
+    if (idx >= 0)
+      return looseOffsetAt(td, idx) + offset;
   }
   if (node != null && node.instanceOf(HTMLBRElement) && node.parentElement === td) {
     const childNodes = Array.from(td.childNodes);
@@ -4538,7 +4692,7 @@ function execCellCommand(td) {
   const st = tdStates.get(td);
   if (!st || st.editing)
     return false;
-  const snap = st.undoStack.pop();
+  const snap = st.undoStack.pop() ?? adoptStashedUndo(td, st);
   if (!snap)
     return true;
   st.undoing = true;
@@ -4550,6 +4704,37 @@ function execCellCommand(td) {
     st.undoing = false;
   }
   return true;
+}
+function hashSource(s) {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+var stashedUndo = null;
+function stashUndoForRebuild(td, key, r, c) {
+  const st = tdStates.get(td);
+  if (!st || !st.undoStack.length)
+    return;
+  stashedUndo = { key, r, c, stack: st.undoStack.slice(), at: Date.now() };
+}
+function adoptStashedUndo(td, st) {
+  const s = stashedUndo;
+  if (!s)
+    return void 0;
+  if (Date.now() - s.at > 3e5) {
+    stashedUndo = null;
+    return void 0;
+  }
+  if (td.dataset.vtR !== String(s.r) || td.dataset.vtC !== String(s.c))
+    return void 0;
+  if (td.closest("table")?.dataset.vtSrcKey !== s.key)
+    return void 0;
+  st.undoStack.push(...s.stack);
+  stashedUndo = null;
+  return st.undoStack.pop();
 }
 function notifyInput(td, st) {
   if (st.composing)
@@ -4563,32 +4748,61 @@ function attachWysiwyg(td, ctx) {
     return;
   const st = { ctx, composing: false, suppress: false, editing: false, lastSrcSeg: null, lastCaret: 0, lastLoc: null, undoStack: [], queuedCaret: 0, hugged: /* @__PURE__ */ new Set() };
   tdStates.set(td, st);
+  td.addEventListener("keydown", (e) => {
+    if (!isWysiwyg(td))
+      return;
+    const now = Date.now();
+    const imeEvt = isImeKeyEvent(e);
+    if (imeEvt) {
+      st.imePending = true;
+      st.lastImeKeyAt = now;
+      st.lastTypingAt = now;
+      return;
+    }
+    if (MODIFIER_KEYS.has(e.key))
+      return;
+    st.imePending = false;
+    st.lastImeKeyAt = void 0;
+    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey || e.key === "Backspace" || e.key === "Delete" || e.key === "Enter") {
+      st.lastTypingAt = now;
+    }
+  }, true);
+  const armCompTimer = () => {
+    if (st.compTimer)
+      window.clearTimeout(st.compTimer);
+    st.compTimer = window.setTimeout(() => {
+      st.composing = false;
+      st.compTimer = null;
+    }, 3e3);
+  };
   td.addEventListener("compositionstart", () => {
     st.composing = true;
-    if (st.compTimer)
-      window.clearTimeout(st.compTimer);
-    st.compTimer = window.setTimeout(() => {
-      st.composing = false;
-      st.compTimer = null;
-    }, 3e3);
+    st.lastTypingAt = Date.now();
+    st.compStartCaret = caretSourceOffset(td) ?? st.lastCaret;
+    armCompTimer();
   });
   td.addEventListener("compositionupdate", () => {
-    if (st.compTimer)
-      window.clearTimeout(st.compTimer);
-    st.compTimer = window.setTimeout(() => {
-      st.composing = false;
-      st.compTimer = null;
-    }, 3e3);
+    st.composing = true;
+    st.lastTypingAt = Date.now();
+    armCompTimer();
   });
   td.addEventListener("compositionend", (e) => {
+    const now = Date.now();
+    const compStartCaret = st.compStartCaret;
+    st.compStartCaret = void 0;
     st.composing = false;
+    st.imePending = false;
+    st.lastImeKeyAt = void 0;
+    st.lastCompEndAt = now;
+    st.lastTypingAt = now;
     if (st.compTimer) {
       window.clearTimeout(st.compTimer);
       st.compTimer = null;
     }
-    if (e.data === "\uFF1A") {
+    const committed = e.data ?? "";
+    if (committed === "\uFF1A") {
       const fixColonCaret = () => {
-        if (!isWysiwyg(td) || st.composing)
+        if (!isWysiwyg(td) || st.composing || isImeKeyPending(td))
           return;
         if (document.activeElement !== td)
           return;
@@ -4596,22 +4810,48 @@ function attachWysiwyg(td, ctx) {
         if (off == null)
           return;
         const src = projectSource(td);
-        if (src[off] === ":")
+        if (src[off] === ":") {
           placeSuppressed(td, st, off + 1);
+        }
       };
       window.setTimeout(fixColonCaret, 60);
       window.setTimeout(fixColonCaret, 300);
       window.setTimeout(fixColonCaret, 800);
     }
-    scheduleRebuild(td, st, false);
+    const inPlace = trySyncPlainTextInPlace(td, committed);
+    const offNow = caretSourceOffset(td);
+    const resolvedCaret = resolveCompositionEndCaret({
+      startCaret: compStartCaret,
+      currentCaret: offNow,
+      lastCaret: st.lastCaret,
+      committed,
+      fullSource: projectSource(td)
+    });
+    st.lastCaret = resolvedCaret;
+    if (inPlace) {
+      if (offNow != null && resolvedCaret > offNow) {
+        placeSuppressed(td, st, resolvedCaret);
+      }
+    } else {
+      scheduleRebuild(td, st, false);
+    }
     notifyInput(td, st);
   });
   const healStuckComposing = (ie) => {
     if (!st.composing)
       return false;
-    if (ie.inputType === "insertCompositionText" || ie.inputType === "deleteCompositionText" || ie.inputType === "insertFromComposition")
+    if (ie.isComposing === true)
+      return false;
+    const it = ie.inputType ?? "";
+    if (!it || /composition/i.test(it))
+      return false;
+    if (!EXPLICIT_NON_COMPOSITION_INPUT_TYPES.has(it))
       return false;
     st.composing = false;
+    if (st.compTimer) {
+      window.clearTimeout(st.compTimer);
+      st.compTimer = null;
+    }
     scheduleRebuild(td, st);
     return true;
   };
@@ -4659,6 +4899,14 @@ function attachWysiwyg(td, ctx) {
     if (!isWysiwyg(td))
       return;
     const ie = e;
+    st.lastTypingAt = Date.now();
+    if (!st.composing && (ie.isComposing === true || ie.inputType === "insertCompositionText")) {
+      st.composing = true;
+      if (st.compStartCaret == null)
+        st.compStartCaret = caretSourceOffset(td) ?? st.lastCaret;
+      armCompTimer();
+      return;
+    }
     if (st.composing) {
       healStuckComposing(ie);
       if (st.composing)
@@ -4822,6 +5070,19 @@ function attachWysiwyg(td, ctx) {
     if (!isWysiwyg(td))
       return;
     const ie = e;
+    st.lastTypingAt = Date.now();
+    if (!st.composing && (ie.isComposing === true || ie.inputType === "insertCompositionText")) {
+      st.composing = true;
+      if (st.compStartCaret == null)
+        st.compStartCaret = st.lastCaret;
+      armCompTimer();
+      if ((ie.inputType ?? "").startsWith("delete"))
+        pendingCollapse = "del";
+      const offNow = caretSourceOffset(td);
+      if (offNow != null)
+        st.lastCaret = offNow;
+      return;
+    }
     if (st.composing) {
       healStuckComposing(ie);
       if (st.composing) {
@@ -4886,19 +5147,24 @@ function attachWysiwyg(td, ctx) {
       }
       const off = caretSourceOffset(td);
       if (off == null) {
-        scheduleRebuild(td, st);
+        if (!trySyncPlainTextInPlace(td, ie.data))
+          scheduleRebuild(td, st);
+        notifyInput(td, st);
         return;
       }
       const seg = segAtOffset(td, off);
       if (!seg) {
+        if (!trySyncPlainTextInPlace(td, ie.data))
+          scheduleRebuild(td, st);
         notifyInput(td, st);
-        scheduleRebuild(td, st);
         return;
       }
       const s = parseInt(seg.dataset.s ?? "0", 10);
       const e2 = parseInt(seg.dataset.e ?? "0", 10);
-      if (off <= s || off >= e2)
-        scheduleRebuild(td, st);
+      if (off <= s || off >= e2) {
+        if (!trySyncPlainTextInPlace(td, ie.data))
+          scheduleRebuild(td, st);
+      }
       notifyInput(td, st);
       return;
     }
@@ -4980,7 +5246,8 @@ function attachWysiwyg(td, ctx) {
     if (!isWysiwyg(td) || st.composing)
       return;
     e.preventDefault();
-    const text = e.clipboardData?.getData("text/plain") ?? "";
+    const cd = e.clipboardData;
+    const text = cd?.getData("text/plain") ?? "";
     const mdRows = ctx.onMdGridPaste ? parseMarkdownTable(text) : null;
     if (mdRows) {
       const r0 = parseInt(td.dataset.vtR ?? "-1", 10);
@@ -4989,6 +5256,14 @@ function attachWysiwyg(td, ctx) {
         ctx.onMdGridPaste(r0, c0, mdRows);
         return;
       }
+    }
+    const vtSrc = cd?.getData(VTABLE_SRC_MIME) ?? "";
+    const htmlPiece = htmlToSourcePiece(cd?.getData("text/html") ?? "");
+    const distorted = /<(img|input|a)[\s>]/i.test(htmlPiece);
+    const piece = distorted ? vtSrc || htmlPiece : htmlPiece || vtSrc;
+    if (piece) {
+      programEdit(td, st, null, null, piece);
+      return;
     }
     if (text)
       programEdit(td, st, null, null, text);
@@ -5027,6 +5302,8 @@ function onSelectionChange(td, st) {
   const off = caretSourceOffset(td);
   if (off != null)
     st.lastCaret = off;
+  if (isImeKeyPending(td))
+    return;
   if (st.editing)
     return;
   if (range.collapsed && normalizeTailAnchorCaret(td))
@@ -5045,8 +5322,9 @@ function onSelectionChange(td, st) {
   const loc = locateStart(td, range);
   const cur = loc.el;
   const adj = caretNeighborSegs(td, range);
-  if (expireHugged(td, st, adj, off))
+  if (expireHugged(td, st, adj, off)) {
     return;
+  }
   if (st.lastSrcSeg && st.lastSrcSeg.isConnected && st.lastSrcSeg.dataset.view === "src") {
     if (st.lastSrcSeg !== cur && !adj.includes(st.lastSrcSeg)) {
       st.lastSrcSeg = null;
@@ -5296,7 +5574,100 @@ function arrowIntoSegTail(left, extend) {
   }, 0);
   return true;
 }
-var rebuildQueued = false;
+var EXPLICIT_NON_COMPOSITION_INPUT_TYPES = /* @__PURE__ */ new Set([
+  "insertText",
+  "deleteContentBackward",
+  "deleteContentForward",
+  "deleteByCut",
+  "deleteByDrag",
+  "insertParagraph",
+  "insertLineBreak",
+  "insertFromPaste",
+  "historyUndo",
+  "historyRedo"
+]);
+function canSyncPlainTextInPlace(committedData, fullSrc, hasPendingCollapse) {
+  if (hasPendingCollapse)
+    return false;
+  if (/[\r\n]/.test(committedData) || SYNTAX_INPUT_RE.test(committedData))
+    return false;
+  if (/[\r\n]/.test(fullSrc))
+    return false;
+  return true;
+}
+function trySyncPlainTextInPlaceReason(td, committedData) {
+  const src = projectSource(td);
+  if (pendingCollapse != null)
+    return "pendingCollapse";
+  if (/[\r\n]/.test(committedData))
+    return "committedNL";
+  if (SYNTAX_INPUT_RE.test(committedData))
+    return "committedSyntax";
+  if (/[\r\n]/.test(src))
+    return "srcNL";
+  if (!canSyncPlainTextInPlace(committedData, src, false))
+    return "cannotSync";
+  if (td.childNodes.length === 1 && td.firstChild?.nodeType === Node.TEXT_NODE) {
+    if (SYNTAX_INPUT_RE.test(src))
+      return "bareTextSyntax";
+    if (/<br/i.test(src))
+      return "bareTextBr";
+    return null;
+  }
+  const segNodes = [];
+  let tailAnchor = null;
+  for (const n of Array.from(td.childNodes)) {
+    if (!n || !n.instanceOf(HTMLElement))
+      return `nonEl:${n?.nodeType}`;
+    if (n.instanceOf(HTMLBRElement) && n.dataset.vtBr === "1") {
+      segNodes.push(n);
+      continue;
+    }
+    if (!n.classList.contains(SEG_CLS))
+      return `nonSeg:${n.tagName}`;
+    if (n.dataset.src === "" && n.dataset.kind === "text" && n === td.lastChild) {
+      tailAnchor = n;
+    } else {
+      segNodes.push(n);
+    }
+  }
+  const parsed = parseSegments(src);
+  if (parsed.length !== segNodes.length)
+    return `segCount:${parsed.length}!=${segNodes.length}`;
+  for (let i = 0; i < parsed.length; i++) {
+    const seg = parsed[i];
+    const el = segNodes[i];
+    if (seg.kind === "br") {
+      if (!el.instanceOf(HTMLBRElement) || el.dataset.vtBr !== "1")
+        return `brMismatch:${i}`;
+      continue;
+    }
+    if ((el.dataset.kind ?? "") !== seg.kind)
+      return `kindMismatch:${i}:${el.dataset.kind}!=${seg.kind}`;
+    if (seg.kind !== "text" && (el.dataset.src ?? "") !== seg.raw)
+      return `srcMismatch:${i}`;
+    if (seg.kind === "text" && el.dataset.view !== "src")
+      return `viewMismatch:${i}`;
+  }
+  for (let i = 0; i < parsed.length; i++) {
+    const seg = parsed[i];
+    if (seg.kind === "br")
+      continue;
+    const el = segNodes[i];
+    el.dataset.s = String(seg.start);
+    el.dataset.e = String(seg.end);
+    if (seg.kind === "text")
+      el.dataset.src = seg.raw;
+  }
+  if (tailAnchor) {
+    tailAnchor.dataset.s = String(src.length);
+    tailAnchor.dataset.e = String(src.length);
+  }
+  return null;
+}
+function trySyncPlainTextInPlace(td, committedData) {
+  return trySyncPlainTextInPlaceReason(td, committedData) === null;
+}
 var pendingCollapse = null;
 function segHasText(t2, off) {
   const parts = t2.split(/<br>/i);
@@ -5369,20 +5740,46 @@ function settleCaretAfterEdit(td, st, caretAt) {
     hugReveal(td, st, caretNeighborSegs(td, sel.getRangeAt(0)));
   }
 }
+function scheduleDeferredRebuild(td, st) {
+  if (st.deferredRebuildTimer)
+    window.clearTimeout(st.deferredRebuildTimer);
+  const remaining = st.imePending && st.lastImeKeyAt != null ? Math.max(120, IME_PENDING_MS - (Date.now() - st.lastImeKeyAt)) : 120;
+  st.deferredRebuildTimer = window.setTimeout(() => {
+    st.deferredRebuildTimer = null;
+    if (!isWysiwyg(td) || !td.isConnected)
+      return;
+    if (st.composing || isImeKeyPending(td)) {
+      scheduleDeferredRebuild(td, st);
+      return;
+    }
+    rebuild(td, st, caretSourceOffset(td) ?? st.queuedCaret);
+    notifyInput(td, st);
+  }, remaining);
+}
 function scheduleRebuild(td, st, trustSnapshot = true, caretOverride) {
   const snap = caretOverride ?? (trustSnapshot ? caretSourceOffset(td) ?? st.lastCaret : st.lastCaret);
-  if (rebuildQueued) {
+  if (st.rebuildQueued) {
     st.queuedCaret = snap;
     return;
   }
-  rebuildQueued = true;
+  st.rebuildQueued = true;
   st.queuedCaret = snap;
   window.setTimeout(() => {
-    rebuildQueued = false;
-    if (!isWysiwyg(td) || !td.isConnected)
+    st.rebuildQueued = false;
+    if (!isWysiwyg(td) || !td.isConnected) {
       return;
-    if (st.composing)
+    }
+    if (st.composing) {
       return;
+    }
+    if (isImeKeyPending(td)) {
+      scheduleDeferredRebuild(td, st);
+      return;
+    }
+    if (st.deferredRebuildTimer) {
+      window.clearTimeout(st.deferredRebuildTimer);
+      st.deferredRebuildTimer = null;
+    }
     rebuild(td, st, st.queuedCaret);
     notifyInput(td, st);
   }, 0);
@@ -5472,6 +5869,15 @@ function programEdit(td, st, delFrom, delTo, insert) {
   notifyInput(td, st);
 }
 var detachedKeySink = { push: () => false };
+function insertCommittedText(td, text) {
+  if (!text)
+    return false;
+  const st = tdStates.get(td);
+  if (!st || !isWysiwyg(td) || st.editing || st.composing)
+    return false;
+  programEdit(td, st, null, null, text);
+  return true;
+}
 function replayKeys(td, keys) {
   const st = tdStates.get(td);
   if (!st || !isWysiwyg(td))
@@ -5518,6 +5924,53 @@ function replayKeys(td, keys) {
     td.dispatchEvent(typeof InputEvent === "function" ? new InputEvent("input", { inputType, bubbles: true }) : Object.assign(new Event("input", { bubbles: true }), { inputType }));
   }
 }
+var VTABLE_SRC_MIME = "application/x-vtable-source";
+function selectedHtml(range) {
+  const box = createDiv();
+  box.appendChild(range.cloneContents());
+  for (const el of Array.from(box.querySelectorAll("*"))) {
+    for (const attr of Array.from(el.attributes)) {
+      const keep = el.tagName === "A" && attr.name === "href" || el.tagName === "IMG" && (attr.name === "src" || attr.name === "alt");
+      if (!keep)
+        el.removeAttribute(attr.name);
+    }
+  }
+  return box.innerHTML;
+}
+function htmlToSourcePiece(html) {
+  if (!html || !/<[a-z][^>]*>/i.test(html) || /<table[\s>]/i.test(html))
+    return "";
+  const body = parseTrustedHtml(html);
+  body.querySelectorAll("style, link, meta, title").forEach((n) => n.remove());
+  const stripComments = (node) => {
+    for (const child of Array.from(node.childNodes)) {
+      if (child.nodeType === Node.COMMENT_NODE)
+        child.remove();
+      else
+        stripComments(child);
+    }
+  };
+  stripComments(body);
+  for (const el of Array.from(body.querySelectorAll("*"))) {
+    for (const attr of Array.from(el.attributes)) {
+      const keep = el.tagName === "A" && attr.name === "href" || el.tagName === "IMG" && (attr.name === "src" || attr.name === "alt");
+      if (!keep)
+        el.removeAttribute(attr.name);
+    }
+  }
+  for (let round = 0; round < 8; round++) {
+    const blocks = Array.from(body.querySelectorAll("div, p, ul, ol, li, h1, h2, h3, h4, h5, h6, blockquote, pre"));
+    if (!blocks.length)
+      break;
+    for (const el of blocks)
+      el.replaceWith(...Array.from(el.childNodes), createEl("br"));
+  }
+  for (const el of Array.from(body.querySelectorAll("span"))) {
+    if (!el.attributes.length)
+      el.replaceWith(...Array.from(el.childNodes));
+  }
+  return body.innerHTML.replace(/[\u200B\uFEFF]/g, "").trim();
+}
 function handleCopyCut(td, st, e, type) {
   if (!isWysiwyg(td) || st.composing)
     return;
@@ -5527,16 +5980,39 @@ function handleCopyCut(td, st, e, type) {
   const range = sel.getRangeAt(0);
   if (range.collapsed || !td.contains(range.startContainer))
     return;
+  e.stopPropagation();
   const rng = selectionSourceRange(td);
   if (!rng)
     return;
-  const src = projectSource(td);
-  const text = src.slice(rng.a, rng.b);
-  e.clipboardData?.setData("text/plain", text);
+  if (type === "copy") {
+    try {
+      e.clipboardData?.setData(VTABLE_SRC_MIME, projectSource(td).slice(rng.a, rng.b));
+    } catch {
+    }
+    return;
+  }
   e.preventDefault();
-  e.stopPropagation();
-  if (type === "cut")
-    programEdit(td, st, rng.a, rng.b, "");
+  let copied = false;
+  try {
+    copied = compatExecCommand(document, "copy");
+  } catch {
+    copied = false;
+  }
+  if (!copied) {
+    const cd = e.clipboardData;
+    const html = selectedHtml(range);
+    try {
+      cd?.setData("text/plain", sel.toString() || projectSource(td).slice(rng.a, rng.b));
+    } catch {
+    }
+    if (html) {
+      try {
+        cd?.setData("text/html", html);
+      } catch {
+      }
+    }
+  }
+  programEdit(td, st, rng.a, rng.b, "");
 }
 
 // src/modes.ts
@@ -6141,15 +6617,118 @@ var normSourceForRestore = (s) => s.replace(/\r\n/g, "\n").trimEnd();
 var hostInstances = /* @__PURE__ */ new WeakMap();
 var CLEAN_SKIP_MS = 1e3;
 var sameSource = (a, b) => a === b || normSourceForRestore(a) === normSourceForRestore(b);
+function isImeSinkElement(el) {
+  return !!el && !!el.classList?.contains("vt-ime-sink");
+}
+function shouldDeferInputCommit(isComposing, inGrace) {
+  return isComposing || inGrace;
+}
+function shouldHoldAutoSaveWhileEditing(opts) {
+  if (opts.force)
+    return false;
+  return opts.focusInEditableCell || opts.focusInImeSink;
+}
+function shouldTreatAsUserMovedFocusAway(opts) {
+  if (!opts.holder || !opts.holder.isConnected)
+    return false;
+  if (opts.table.contains(opts.holder))
+    return false;
+  if (opts.isImeSink)
+    return false;
+  if (opts.holder.closest(".vt-bar, .vt-bottom-bar, .vt-c-strip, .vt-a-strip"))
+    return false;
+  if (!opts.isStealLike)
+    return true;
+  return opts.msSinceOutsidePointer < 2e3;
+}
+function shouldHideToolbarOnD2Timeout(opts) {
+  return opts.tableConnected && !opts.focusInTable && !opts.focusInImeSink && !opts.hasSelection && !opts.popupOpen && !opts.uiClick && !opts.restorePending;
+}
 var focusRestoreArmed = false;
 var focusRestoreArmTimer = null;
 var pendingKeys = [];
+var imeSink = null;
+var imeSinkComposing = false;
+var imeSinkSafetyTimer = null;
+var pendingImeTransfer = null;
+var IME_SINK_SAFETY_MS = 5e3;
+var clearPendingImeTransfer = () => {
+  if (pendingImeTransfer) {
+    window.clearTimeout(pendingImeTransfer.timer);
+    pendingImeTransfer = null;
+  }
+};
+var clearImeSinkSafetyTimer = () => {
+  if (imeSinkSafetyTimer !== null) {
+    window.clearTimeout(imeSinkSafetyTimer);
+    imeSinkSafetyTimer = null;
+  }
+};
+var removeImeSink = () => {
+  clearImeSinkSafetyTimer();
+  imeSinkComposing = false;
+  if (imeSink) {
+    const sink = imeSink;
+    imeSink = null;
+    sink.textContent = "";
+    sink.remove();
+  }
+};
+var armImeSinkSafetyTimer = () => {
+  clearImeSinkSafetyTimer();
+  imeSinkSafetyTimer = window.setTimeout(() => {
+    imeSinkSafetyTimer = null;
+    imeSinkComposing = false;
+    if (pendingImeTransfer) {
+      const text = imeSink?.textContent ?? "";
+      const transfer = pendingImeTransfer;
+      clearPendingImeTransfer();
+      removeImeSink();
+      transfer.run(text);
+    } else if (!focusRestoreArmed) {
+      removeImeSink();
+    }
+  }, IME_SINK_SAFETY_MS);
+};
+var setPendingImeTransfer = (run) => {
+  clearPendingImeTransfer();
+  const timer = window.setTimeout(() => {
+    if (!pendingImeTransfer)
+      return;
+    const text = imeSink?.textContent ?? "";
+    const transfer = pendingImeTransfer;
+    clearPendingImeTransfer();
+    removeImeSink();
+    transfer.run(text);
+  }, IME_SINK_SAFETY_MS);
+  pendingImeTransfer = { run, timer };
+};
+var refreshPendingImeTransferTimer = () => {
+  if (!pendingImeTransfer)
+    return;
+  window.clearTimeout(pendingImeTransfer.timer);
+  pendingImeTransfer.timer = window.setTimeout(() => {
+    if (!pendingImeTransfer)
+      return;
+    const text = imeSink?.textContent ?? "";
+    const transfer = pendingImeTransfer;
+    clearPendingImeTransfer();
+    removeImeSink();
+    transfer.run(text);
+  }, IME_SINK_SAFETY_MS);
+};
 var disarmFocusRestore = () => {
   focusRestoreArmed = false;
   pendingKeys.length = 0;
   if (focusRestoreArmTimer !== null) {
     window.clearTimeout(focusRestoreArmTimer);
     focusRestoreArmTimer = null;
+  }
+  if (imeSink && !imeSinkComposing && !pendingImeTransfer) {
+    if (document.activeElement === imeSink)
+      removeImeSink();
+    else
+      drainImeSink();
   }
 };
 var armFocusRestore = () => {
@@ -6177,30 +6756,112 @@ var installFocusNet = () => {
   document.addEventListener("keydown", (e) => {
     if (document.activeElement !== document.body)
       return;
+    if (focusRestoreArmed && (e.key === "Process" || compatKeyCode(e) === 229)) {
+      focusImeSink();
+      return;
+    }
     if (netCapture(e)) {
       e.preventDefault();
       e.stopPropagation();
     }
   }, true);
-  detachedKeySink.push = netCapture;
+  detachedKeySink.push = (e) => {
+    if (focusRestoreArmed && (e.key === "Process" || compatKeyCode(e) === 229)) {
+      focusImeSink();
+      return false;
+    }
+    return netCapture(e);
+  };
   document.addEventListener("pointerdown", () => {
+    clearPendingImeTransfer();
     if (focusRestoreArmed)
       disarmFocusRestore();
+    if (imeSink && document.activeElement === imeSink)
+      removeImeSink();
   }, true);
 };
+var drainImeSink = (targetTd) => {
+  if (!imeSink || imeSinkComposing || document.activeElement === imeSink)
+    return;
+  const text = imeSink.textContent ?? "";
+  const td = targetTd ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+  removeImeSink();
+  if (text && td && td.instanceOf(HTMLElement) && td.tagName === "TD" && isWysiwyg(td)) {
+    if (!insertCommittedText(td, text))
+      replayKeys(td, [...text]);
+  }
+};
+var focusImeSink = () => {
+  const existing = imeSink && imeSink.isConnected ? imeSink : null;
+  if (!existing) {
+    imeSink = document.body.createDiv({ cls: "vt-ime-sink", attr: { contenteditable: "true" } });
+    imeSink.addEventListener("compositionstart", () => {
+      imeSinkComposing = true;
+      armImeSinkSafetyTimer();
+      refreshPendingImeTransferTimer();
+    });
+    imeSink.addEventListener("compositionupdate", () => {
+      armImeSinkSafetyTimer();
+      refreshPendingImeTransferTimer();
+    });
+    imeSink.addEventListener("compositionend", (e) => {
+      imeSinkComposing = false;
+      clearImeSinkSafetyTimer();
+      const text = imeSink?.textContent || e.data || "";
+      if (pendingImeTransfer) {
+        const transfer = pendingImeTransfer;
+        clearPendingImeTransfer();
+        removeImeSink();
+        transfer.run(text);
+        return;
+      }
+      if (focusRestoreArmed) {
+        armImeSinkSafetyTimer();
+        return;
+      }
+      drainImeSink();
+      if (imeSink)
+        removeImeSink();
+    });
+    imeSink.addEventListener("input", () => {
+      if (!imeSinkComposing && document.activeElement !== imeSink)
+        drainImeSink();
+    });
+  } else if (!imeSinkComposing && !existing.textContent) {
+    existing.textContent = "";
+  }
+  if (document.activeElement !== imeSink)
+    imeSink?.focus();
+};
 var flushPendingKeys = (td) => {
-  if (!focusRestoreArmed && !pendingKeys.length)
+  if (!focusRestoreArmed && !pendingKeys.length && !imeSink)
     return;
   const keys = pendingKeys.splice(0, pendingKeys.length);
+  clearPendingImeTransfer();
   disarmFocusRestore();
   if (keys.length)
     replayKeys(td, keys);
+  drainImeSink(td);
 };
+function reassertCaretNextFrame(td, place) {
+  window.requestAnimationFrame(() => {
+    if (!td.isConnected || document.activeElement !== td)
+      return;
+    if (isImeBusyCell(td))
+      return;
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount && td.contains(sel.getRangeAt(0).startContainer))
+      return;
+    place();
+  });
+}
 var lastTableFocus = null;
 var lastOutsidePointerAt = 0;
 function isStealLikeFocus(dest, tableHost) {
   if (document.body.dataset.vtPopupOpen === "1" && dest?.closest?.(".vt-c-strip, .vt-a-strip"))
     return false;
+  if (isImeSinkElement(dest))
+    return true;
   if (!dest || dest === document.body)
     return true;
   if (tableHost.contains(dest))
@@ -6319,7 +6980,14 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
   let builtFromHandover = false;
   {
     const inst = hostInstances.get(el);
-    if (inst?.clean && Date.now() - inst.clean.at < CLEAN_SKIP_MS && el.isConnected && inst.live() && sameSource(inst.clean.source, source)) {
+    const composingNow = !!inst && isComposingWithin(el);
+    if (inst?.clean && (Date.now() - inst.clean.at < CLEAN_SKIP_MS || composingNow) && el.isConnected && inst.live() && sameSource(inst.clean.source, source)) {
+      pendingFocusRestore = null;
+      disarmFocusRestore();
+      inst.refresh();
+      return;
+    }
+    if (composingNow && inst && el.isConnected && inst.live()) {
       pendingFocusRestore = null;
       disarmFocusRestore();
       inst.refresh();
@@ -6435,6 +7103,7 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
     window.requestAnimationFrame(chartTick);
   }
   const table = wrap.createEl("table", { cls: "vt" });
+  table.dataset.vtSrcKey = hashSource(source);
   const tbody = table.createEl("tbody");
   const hsBar = el.createDiv({ cls: "vt-hs-bar" });
   hsBar.style.display = `none`;
@@ -6545,7 +7214,7 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
     onOpenLink(link);
   };
   const flushCommit = () => {
-    flushInputCommit();
+    flushInputCommit(true);
     if (table.isConnected) {
       projectActiveCellNow();
       flushActiveCell();
@@ -6598,6 +7267,12 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
       };
     }
     const out = serialize(data);
+    {
+      const tdEl = cellMap[focusedR]?.[focusedC];
+      if (tdEl && tdEl.isConnected && document.activeElement === tdEl) {
+        stashUndoForRebuild(tdEl, hashSource(out), focusedR, focusedC);
+      }
+    }
     lastCommittedSource = out;
     onCommit(out);
   };
@@ -6627,17 +7302,43 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
   const INPUT_COMMIT_MAX_WAIT_MS = 1e3;
   let inputCommitTimer = null;
   let inputCommitFirstAt = 0;
-  const flushInputCommit = () => {
+  const isFocusedInEditableCell = () => {
+    const ae = document.activeElement;
+    if (!(ae instanceof HTMLElement) || !table.contains(ae))
+      return false;
+    const td = ae.matches("td") ? ae : ae.closest("td");
+    if (!td)
+      return false;
+    return isWysiwyg(td) || ae.getAttribute?.("contenteditable") === "true" || ae.isContentEditable === true;
+  };
+  const flushInputCommit = (force = false) => {
     if (inputCommitTimer != null) {
       window.clearTimeout(inputCommitTimer);
       inputCommitTimer = null;
     }
+    if (!table.isConnected) {
+      inputCommitFirstAt = 0;
+      return;
+    }
+    const inComp = !!(imeSink && imeSinkComposing) || isStrictComposingWithin(table);
+    const focusInEditableCell = isFocusedInEditableCell();
+    const focusInImeSink = isImeSinkElement(document.activeElement);
+    if (shouldHoldAutoSaveWhileEditing({ force, focusInEditableCell, focusInImeSink })) {
+      projectActiveCellNow();
+      inputCommitFirstAt = 0;
+      return;
+    }
+    const typingActive = inComp || isTypingActiveWithin(table);
+    if (inComp || !force && shouldDeferInputCommit(false, typingActive)) {
+      projectActiveCellNow();
+      const delay = getDeferDelayMs(table, INPUT_COMMIT_IDLE_MS);
+      inputCommitTimer = window.setTimeout(() => {
+        inputCommitTimer = null;
+        flushInputCommit(false);
+      }, delay);
+      return;
+    }
     inputCommitFirstAt = 0;
-    if (!table.isConnected)
-      return;
-    const ae = document.activeElement;
-    if (ae instanceof HTMLElement && ae.matches("td") && isComposingCell(ae))
-      return;
     projectActiveCellNow();
     const next = serialize(data);
     if (next === lastCommittedSource) {
@@ -6650,19 +7351,32 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
   };
   const queueInputCommit = () => {
     projectActiveCellNow();
+    const inComp = !!(imeSink && imeSinkComposing) || isStrictComposingWithin(table);
+    const focusInEditableCell = isFocusedInEditableCell();
+    const focusInImeSink = isImeSinkElement(document.activeElement);
+    if (shouldHoldAutoSaveWhileEditing({ force: false, focusInEditableCell, focusInImeSink })) {
+      if (inputCommitTimer != null) {
+        window.clearTimeout(inputCommitTimer);
+        inputCommitTimer = null;
+      }
+      inputCommitFirstAt = 0;
+      return;
+    }
     const now = Date.now();
     if (inputCommitFirstAt === 0)
       inputCommitFirstAt = now;
-    if (now - inputCommitFirstAt >= INPUT_COMMIT_MAX_WAIT_MS) {
-      flushInputCommit();
+    const defer = shouldDeferInputCommit(inComp, isTypingActiveWithin(table));
+    if (!defer && now - inputCommitFirstAt >= INPUT_COMMIT_MAX_WAIT_MS) {
+      flushInputCommit(false);
       return;
     }
     if (inputCommitTimer != null)
       window.clearTimeout(inputCommitTimer);
+    const delay = defer ? getDeferDelayMs(table, INPUT_COMMIT_IDLE_MS) : INPUT_COMMIT_IDLE_MS;
     inputCommitTimer = window.setTimeout(() => {
       inputCommitTimer = null;
-      flushInputCommit();
-    }, INPUT_COMMIT_IDLE_MS);
+      flushInputCommit(false);
+    }, delay);
   };
   const applyFocusRestore = (dr, dc, resetCaret) => {
     if (!table.contains(document.activeElement) && !toolbarAnchorCell()) {
@@ -6771,9 +7485,11 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
     }
     if (import_obsidian4.Platform.isIosApp) {
       window.requestAnimationFrame(() => {
-        if (td.isConnected && document.activeElement === td)
+        if (td.isConnected && document.activeElement === td && !isImeBusyCell(td))
           place();
       });
+    } else {
+      reassertCaretNextFrame(td, place);
     }
     return true;
   };
@@ -7035,6 +7751,14 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
       flushActiveCell();
       const before = serialize(data);
       apply();
+      const act0 = document.activeElement;
+      if (act0 && act0.instanceOf(HTMLElement) && act0.tagName === "TD" && isWysiwyg(act0) && table.contains(act0)) {
+        const rr0 = parseInt(act0.dataset.vtR ?? "-1", 10);
+        const cc0 = parseInt(act0.dataset.vtC ?? "-1", 10);
+        const cd0 = grid[rr0]?.[cc0];
+        if (cd0 && projectSource(act0) !== cd0.t)
+          resyncCellFromSource(act0, cd0.t);
+      }
       const after = serialize(data);
       if (after === before) {
         if (allDone)
@@ -7120,11 +7844,33 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
     pardonRibbon = !!(t2 && !el.contains(t2) && t2.closest?.(".workspace-ribbon"));
     if (!t2 || el.contains(t2) || t2.closest?.(".vt-bar, .vt-bottom-bar, .vt-c-strip, .vt-a-strip, .vt-drag-grip, .vt-ghost, .vt-sort-pill, .menu, .modal, .modal-container, .suggestion-container, .workspace-ribbon, .prompt"))
       return;
+    if (t2.closest?.(".vtable-container"))
+      return;
     lastOutsidePointerAt = Date.now();
     clearSelection();
     toolbar.hide();
   };
   document.addEventListener("pointerdown", onOutsidePointer, true);
+  const onVisibilityFlush = () => {
+    if (!el.isConnected) {
+      document.removeEventListener("visibilitychange", onVisibilityFlush);
+      window.removeEventListener("pagehide", onPageHideFlush);
+      return;
+    }
+    if (document.visibilityState === "hidden") {
+      flushCommit();
+    }
+  };
+  const onPageHideFlush = () => {
+    if (!el.isConnected) {
+      document.removeEventListener("visibilitychange", onVisibilityFlush);
+      window.removeEventListener("pagehide", onPageHideFlush);
+      return;
+    }
+    flushCommit();
+  };
+  document.addEventListener("visibilitychange", onVisibilityFlush);
+  window.addEventListener("pagehide", onPageHideFlush);
   let lastSelDeleteAt = 0;
   const onStructDeleteKey = (e) => {
     if (!el.isConnected) {
@@ -7894,7 +8640,7 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
   };
   const toolbarFlushInput = () => {
     pendingDirty = true;
-    flushInputCommit();
+    flushInputCommit(true);
   };
   const toolbarRefocus = (r, c, sel) => {
     focusCell(r, c, false, sel ? sel.a : null, sel ? sel.b : null);
@@ -8271,6 +9017,11 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
           const src = grid[r][c].t;
           enterWysiwyg(td, src, wysiwygCtx);
           placeCaretAtSourceOffset(td, src.length);
+          reassertCaretNextFrame(td, () => {
+            if (td.dataset.vtView !== "edit")
+              return;
+            placeCaretAtSourceOffset(td, (grid[r]?.[c]?.t ?? "").length);
+          });
         }
         showBarFor();
         window.setTimeout(() => {
@@ -8344,6 +9095,13 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
             cellNow.t = normalizeCellNewlines(html2);
             pendingDirty = true;
           }
+          window.setTimeout(() => {
+            if (Date.now() - lastTablePointerDown < 500 || !td.isConnected)
+              return;
+            if (table.contains(document.activeElement))
+              return;
+            td.dispatchEvent(new FocusEvent("blur", { relatedTarget: document.activeElement }));
+          }, 520 - (Date.now() - lastTablePointerDown) + 30);
           return;
         }
         if (lastTableFocus?.host === el)
@@ -8368,17 +9126,35 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
           if (Date.now() - lastOutsidePointerAt < 400 && !selRects.length)
             hideEditingUi();
           window.setTimeout(() => {
-            if (pendingDirty && !table.contains(document.activeElement)) {
+            if (pendingDirty && !table.contains(document.activeElement) && !isImeSinkElement(document.activeElement)) {
               pendingDirty = false;
               commitKeepingSelection();
             }
             if (!table.isConnected || table.contains(document.activeElement))
+              return;
+            if (isImeSinkElement(document.activeElement))
               return;
             if (isWysiwyg(td))
               exitWysiwyg(td);
             populateCell(td, cell2.t, grid, sourcePath, resolveImage, onTodoToggle(r, c), handleOpenLink);
             td.dataset.vtView = "view";
             scheduleMathRender(td);
+            const uiClick = document.body.dataset.vtBarClick === "1" || document.body.dataset.vtModeClick === "1";
+            const popupOpen = toolbar.popupOpen || document.body.dataset.vtPopupOpen === "1";
+            if (shouldHideToolbarOnD2Timeout({
+              tableConnected: table.isConnected,
+              focusInTable: table.contains(document.activeElement),
+              focusInImeSink: isImeSinkElement(document.activeElement),
+              hasSelection: selRects.length > 0,
+              popupOpen,
+              uiClick,
+              restorePending: !!pendingFocusRestore || focusRestoreArmed || !!pendingImeTransfer
+            })) {
+              if (toolbar.cellEl === td)
+                toolbar.hide();
+              hideEditingUi();
+              updateEdgeBars();
+            }
           }, 100);
           return;
         }
@@ -8391,9 +9167,9 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
           pendingDirty = true;
         }
         if (!table.isConnected) {
-          if (contentChanged) {
-            commit();
+          if (contentChanged || pendingDirty) {
             pendingDirty = false;
+            commit();
           }
           return;
         }
@@ -8695,15 +9471,14 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
         const holder = document.activeElement;
         if (holder == null || !holder.instanceOf(HTMLElement))
           return false;
-        if (!holder.isConnected)
-          return false;
-        if (table.contains(holder))
-          return false;
-        if (holder.closest(".vt-bar, .vt-bottom-bar, .vt-c-strip, .vt-a-strip"))
-          return false;
-        if (!isStealLikeFocus(holder, table))
-          return true;
-        return Date.now() - lastOutsidePointerAt < 2e3;
+        const isSink = isImeSinkElement(holder);
+        return shouldTreatAsUserMovedFocusAway({
+          holder,
+          table,
+          isStealLike: isStealLikeFocus(holder, table),
+          isImeSink: isSink,
+          msSinceOutsidePointer: Date.now() - lastOutsidePointerAt
+        });
       };
       const popupCell = toolbar.cellRC;
       const holder0 = document.activeElement;
@@ -8728,6 +9503,34 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
         }
         if (!isCreation && userMovedFocusAway())
           return false;
+        if (!isCreation && imeSink && imeSinkComposing && imeSink.isConnected) {
+          setPendingImeTransfer((text) => {
+            if (!td.isConnected) {
+              disarmFocusRestore();
+              return;
+            }
+            if (focusCell(fr, fc, caretAtEnd3, textOffset, textOffsetEnd) || document.activeElement === td) {
+              const keys = pendingKeys.splice(0, pendingKeys.length);
+              disarmFocusRestore();
+              if (keys.length)
+                replayKeys(td, keys);
+              if (text) {
+                if (!insertCommittedText(td, text))
+                  replayKeys(td, [...text]);
+              }
+              finishInitialFocus(fr, fc);
+            } else {
+              disarmFocusRestore();
+              const tc = toolbar.cellEl;
+              if ((!tc || !tc.isConnected || table.contains(tc)) && !selRects.length && !toolbar.popupOpen && document.body.dataset.vtPopupOpen !== "1") {
+                toolbar.hide();
+                hideEditingUi();
+              }
+            }
+          });
+          restoredNow = true;
+          return true;
+        }
         if (document.activeElement === td || focusCell(fr, fc, caretAtEnd3, textOffset, textOffsetEnd)) {
           if (document.activeElement === td) {
             flushPendingKeys(td);
@@ -8739,7 +9542,7 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
           return false;
         if (req.expires !== void 0 && Date.now() < req.expires) {
           const holder = document.activeElement;
-          const yieldsToUser = holder != null && holder.instanceOf(HTMLElement) && holder !== document.body && !holder.closest(".cm-editor");
+          const yieldsToUser = holder != null && holder.instanceOf(HTMLElement) && holder !== document.body && !isImeSinkElement(holder) && !holder.closest(".cm-editor");
           if (!yieldsToUser)
             window.setTimeout(tryInitialFocus, 150);
         }
@@ -8755,18 +9558,26 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
         window.requestAnimationFrame(tryInitialFocus);
       } else if (!(restoredNow = tryInitialFocus())) {
         window.requestAnimationFrame(() => {
-          if (!tryInitialFocus())
+          if (!tryInitialFocus()) {
             disarmFocusRestore();
+            if (!table.contains(document.activeElement) && !isImeSinkElement(document.activeElement) && !selRects.length && !toolbar.popupOpen && document.body.dataset.vtPopupOpen !== "1") {
+              const tc = toolbar.cellEl;
+              if (!tc || !tc.isConnected || table.contains(tc))
+                toolbar.hide();
+              hideEditingUi();
+            }
+          }
         });
       }
     }
   }
-  if (!pendingFocusRestore && !restoredNow) {
+  if (!pendingFocusRestore && !restoredNow && !imeSinkComposing) {
     const rc = reviveRC ?? (lastTableFocus && lastTableFocus.host === el && Date.now() - lastTableFocus.at < 2e3 && Date.now() - lastOutsidePointerAt > 2e3 ? { r: lastTableFocus.r, c: lastTableFocus.c, off: lastTableFocus.off, end: lastTableFocus.end } : null);
     if (rc) {
       const tdRv = cellMap[rc.r]?.[rc.c];
-      if (tdRv?.isConnected)
+      if (tdRv?.isConnected) {
         focusCell(rc.r, rc.c, false, rc.off, rc.end);
+      }
     }
   }
   if (pendingScrollAnchor && pendingScrollAnchor.host === el) {
@@ -8907,12 +9718,12 @@ function keepCaretXInTd(td, x) {
   sel.addRange(rng);
 }
 function normalizeCellHtml(html) {
-  const trimmed = html.trim();
-  if (!trimmed)
+  const trimmed = html.replace(/^[\u00a0\u200B\uFEFF\t\n\r\f\v]+/, "");
+  if (!trimmed.trim())
     return "";
   if (/^(?:(?:<div[^>]*>)?\s*<br\s*\/?>\s*(?:<\/div>)?|(?:&nbsp;|\u00a0|\s))+$/.test(trimmed))
     return "";
-  return trimmed.replace(/^<(div|p)>\s*(<br\s*\/?>)?\s*<\/\1>/i, "").replace(/^(&nbsp;|\u00a0|\s)+/, "").replace(/&lt;(br\s*\/?)&gt;/gi, "<$1>");
+  return trimmed.replace(/^<(div|p)>\s*(<br\s*\/?>)?\s*<\/\1>/i, "").replace(/^(&nbsp;|\u00a0|[\t\n\r\f\v])+/, "").replace(/&lt;(br\s*\/?)&gt;/gi, "<$1>");
 }
 function caretTextOffsetInTd(td) {
   if (isWysiwyg(td))
@@ -9369,34 +10180,98 @@ function toggleWrapMd(src, delim) {
 function stripInlineFormat(src) {
   return src.replace(/<\/?(?:b|i|u|s|em|strong|mark|sub|sup|small|big|del|ins|kbd|font|span)\b[^>]*>/gi, "");
 }
-function copyCtxToClipboard(ctx) {
-  let text = "";
-  if (ctx.sel && ctx.sel.rects.length) {
-    const lines = [];
-    for (const rc of ctx.sel.rects) {
-      for (let r = rc.r1; r <= rc.r2; r++) {
-        const cells = [];
-        for (let c = rc.c1; c <= rc.c2; c++) {
-          const cd = ctx.grid[r]?.[c];
-          cells.push(cd ? cellPlainText(cd.t) : "");
-        }
-        lines.push(cells.join("	"));
+var VTABLE_CELLS_MIME = "web application/x-vtable-source";
+function cellHtmlForClipboard(src) {
+  return src.replace(/\r?\n/g, "<br>");
+}
+function packVtCells(cells) {
+  return JSON.stringify({ v: 1, cells });
+}
+function unpackVtCells(json) {
+  try {
+    const o = JSON.parse(json);
+    if (o == null || typeof o !== "object" || !("cells" in o))
+      return null;
+    const cells = o.cells;
+    if (!Array.isArray(cells))
+      return null;
+    const out = [];
+    for (const row of cells) {
+      if (!Array.isArray(row))
+        return null;
+      const line = [];
+      for (const cell2 of row) {
+        if (typeof cell2 !== "string")
+          return null;
+        line.push(cell2);
       }
+      out.push(line);
     }
-    text = lines.join("\n");
-  } else {
-    const cd = ctx.grid[ctx.r]?.[ctx.c];
-    text = cd ? cellPlainText(cd.t) : "";
+    return out.length ? out : null;
+  } catch {
+    return null;
+  }
+}
+function writeSystemClipboard(plain, html, vtCells) {
+  const clip = navigator.clipboard;
+  const fallback = () => {
+    try {
+      void clip?.writeText?.(plain)?.catch?.(() => {
+      });
+    } catch {
+    }
+  };
+  if (!clip || typeof clip.write !== "function" || typeof ClipboardItem === "undefined") {
+    fallback();
+    return;
   }
   try {
-    void navigator.clipboard?.writeText(text)?.catch?.(() => {
-    });
+    void clip.write([new ClipboardItem({ "text/plain": plain, "text/html": html, [VTABLE_CELLS_MIME]: vtCells })]).catch(() => fallback());
   } catch {
+    fallback();
   }
+}
+function copyCtxToClipboard(ctx) {
+  const srcCells = [];
+  const ts = ctx.textSel;
+  if (!(ctx.sel && ctx.sel.rects.length) && ts && ts.b > ts.a) {
+    const src = ctx.grid[ctx.r]?.[ctx.c]?.t ?? "";
+    const piece = src.slice(Math.max(0, ts.a), Math.min(src.length, ts.b));
+    writeSystemClipboard(cellPlainText(piece), "<table><tr><td>" + cellHtmlForClipboard(piece) + "</td></tr></table>", packVtCells([[piece]]));
+    return;
+  }
+  if (ctx.sel && ctx.sel.rects.length) {
+    for (const rc of ctx.sel.rects) {
+      for (let r = rc.r1; r <= rc.r2; r++) {
+        const row = [];
+        for (let c = rc.c1; c <= rc.c2; c++) {
+          const cd = ctx.grid[r]?.[c];
+          row.push(cd ? cd.t : "");
+        }
+        srcCells.push(row);
+      }
+    }
+  } else {
+    const cd = ctx.grid[ctx.r]?.[ctx.c];
+    srcCells.push([cd ? cd.t : ""]);
+  }
+  const plain = srcCells.map((row) => row.map(cellPlainText).join("	")).join("\n");
+  const html = "<table>" + srcCells.map((row) => "<tr>" + row.map((src) => "<td>" + cellHtmlForClipboard(src) + "</td>").join("") + "</tr>").join("") + "</table>";
+  writeSystemClipboard(plain, html, packVtCells(srcCells));
 }
 function clearCtxContent(ctx) {
   if (ctx.sel && ctx.sel.rects.length) {
     ctx.sel.clearContent();
+    return;
+  }
+  const ts = ctx.textSel;
+  const cd = ctx.grid[ctx.r]?.[ctx.c];
+  if (ts && ts.b > ts.a && cd) {
+    const a = Math.max(0, ts.a);
+    const b = Math.min(cd.t.length, ts.b);
+    ctx.apply(() => {
+      cd.t = cd.t.slice(0, a) + cd.t.slice(b);
+    });
     return;
   }
   ctx.apply(() => {
@@ -9406,34 +10281,115 @@ function clearCtxContent(ctx) {
 function plainToCellHtml(text) {
   return escapeHtml(text).replace(/\n/g, "<br>");
 }
-function pasteCtxFromClipboard(ctx) {
-  void navigator.clipboard?.readText?.()?.then((text) => {
-    if (!text)
+function applyClipboardText(ctx, text) {
+  const rows = text.replace(/\r/g, "").split("\n").map((l) => l.split("	"));
+  if (ctx.sel && ctx.sel.rects.length) {
+    const rc = ctx.sel.rects[0];
+    ctx.apply(() => {
+      for (let dr = 0; dr < rows.length; dr++) {
+        for (let dc = 0; dc < rows[dr].length; dc++) {
+          const cd = ctx.grid[rc.r1 + dr]?.[rc.c1 + dc];
+          if (!cd || !visible(cd))
+            continue;
+          cd.t = plainToCellHtml(rows[dr][dc]);
+        }
+      }
+    });
+    return;
+  }
+  ctx.apply(() => {
+    const cd = ctx.grid[ctx.r]?.[ctx.c];
+    if (!cd)
       return;
-    const rows = text.replace(/\r/g, "").split("\n").map((l) => l.split("	"));
-    if (ctx.sel && ctx.sel.rects.length) {
-      const rc = ctx.sel.rects[0];
-      ctx.apply(() => {
-        for (let dr = 0; dr < rows.length; dr++) {
-          for (let dc = 0; dc < rows[dr].length; dc++) {
-            const cd = ctx.grid[rc.r1 + dr]?.[rc.c1 + dc];
-            if (!cd || !visible(cd))
-              continue;
-            cd.t = plainToCellHtml(rows[dr][dc]);
+    cd.t = plainToCellHtml(text);
+  });
+}
+function pasteCtxCells(ctx, cells) {
+  const sel = ctx.sel;
+  const r0 = sel && sel.rects.length ? sel.rects[0].r1 : ctx.r;
+  const c0 = sel && sel.rects.length ? sel.rects[0].c1 : ctx.c;
+  ctx.apply(() => {
+    for (let dr = 0; dr < cells.length; dr++) {
+      for (let dc = 0; dc < cells[dr].length; dc++) {
+        const cd = ctx.grid[r0 + dr]?.[c0 + dc];
+        if (!cd || !visible(cd))
+          continue;
+        cd.t = cells[dr][dc];
+      }
+    }
+  });
+}
+function applyClipboardHtml(ctx, html) {
+  if (/<table[\s>]/i.test(html)) {
+    const rows = [];
+    for (const tr of Array.from(parseTrustedHtml(html).querySelectorAll("tr"))) {
+      const row = [];
+      for (const cellEl of Array.from(tr.querySelectorAll("td, th"))) {
+        const piece2 = htmlToSourcePiece(cellEl.innerHTML);
+        row.push(piece2 || (cellEl.textContent ?? ""));
+      }
+      if (row.length)
+        rows.push(row);
+    }
+    if (!rows.length)
+      return false;
+    pasteCtxCells(ctx, rows);
+    return true;
+  }
+  const piece = htmlToSourcePiece(html);
+  if (!piece)
+    return false;
+  pasteCtxCells(ctx, [[piece]]);
+  return true;
+}
+function pasteCtxFromClipboard(ctx) {
+  const clip = navigator.clipboard;
+  const byText = () => {
+    void clip?.readText?.()?.then((text) => {
+      if (text)
+        applyClipboardText(ctx, text);
+    }).catch(() => {
+      new import_obsidian4.Notice(t("\u65E0\u6CD5\u8BFB\u53D6\u526A\u8D34\u677F\uFF08\u53EF\u80FD\u672A\u6388\u6743\uFF09", "Cannot read clipboard (permission denied)"));
+    });
+  };
+  if (!clip || typeof clip.read !== "function" || typeof ClipboardItem === "undefined") {
+    byText();
+    return;
+  }
+  void clip.read().then(async (items) => {
+    for (const item of items) {
+      const types = item.types ?? [];
+      try {
+        const vtType = types.find((ty) => ty.toLowerCase() === VTABLE_CELLS_MIME);
+        if (vtType) {
+          const cells = unpackVtCells(await (await item.getType(vtType)).text());
+          if (cells) {
+            pasteCtxCells(ctx, cells);
+            return;
           }
         }
-      });
-      return;
+        if (types.includes("text/html")) {
+          const html = await (await item.getType("text/html")).text();
+          if (applyClipboardHtml(ctx, html))
+            return;
+        }
+      } catch {
+      }
     }
-    ctx.apply(() => {
-      const cd = ctx.grid[ctx.r]?.[ctx.c];
-      if (!cd)
-        return;
-      cd.t = plainToCellHtml(text);
-    });
-  }).catch(() => {
-    new import_obsidian4.Notice(t("\u65E0\u6CD5\u8BFB\u53D6\u526A\u8D34\u677F\uFF08\u53EF\u80FD\u672A\u6388\u6743\uFF09", "Cannot read clipboard (permission denied)"));
-  });
+    for (const item of items) {
+      try {
+        if (item.types.includes("text/plain")) {
+          const text = await (await item.getType("text/plain")).text();
+          if (text) {
+            applyClipboardText(ctx, text);
+            return;
+          }
+        }
+      } catch {
+      }
+    }
+    byText();
+  }).catch(() => byText());
 }
 function alignCtx(ctx, mode) {
   if (ctx.sel) {
@@ -9803,6 +10759,14 @@ function showCellMenu(e, data, r, c, toolbar, flushCell, onCommit, setMode, sel,
   const apply = (fn, shift) => {
     flushCell();
     fn();
+    const ae = document.activeElement;
+    if (ae && ae.instanceOf(HTMLElement) && ae.tagName === "TD" && isWysiwyg(ae)) {
+      const rr = parseInt(ae.dataset.vtR ?? "-1", 10);
+      const cc = parseInt(ae.dataset.vtC ?? "-1", 10);
+      const cd2 = grid[rr]?.[cc];
+      if (cd2 && projectSource(ae) !== cd2.t)
+        resyncCellFromSource(ae, cd2.t);
+    }
     onCommit(shift);
   };
   const applyFragment = (fn) => {
@@ -11730,6 +12694,12 @@ var LEGACY_DEFAULT_CONTEXT_MENU = [
   "vt.underline\uFF5Cvt.subscript\uFF5Cvt.superscript\uFF5Cvt.code\uFF5Cvt.clearFormat",
   "vt.pickColor"
 ].join("\n");
+function cancelPendingEditorReveal(editor) {
+  const cm = editor.cm;
+  const viewState = cm?.viewState;
+  if (viewState && "scrollTarget" in viewState)
+    viewState.scrollTarget = null;
+}
 function menuActionKey(src) {
   return src.split("\n").flatMap((line) => line.split("\uFF5C")).map((item) => item.trim().split("|")[0].trim()).filter((id) => id && id !== "---").sort().join(",");
 }
@@ -11889,6 +12859,17 @@ ${first}`, 0);
       if (document.visibilityState === "hidden")
         this.toolbar.hide();
     });
+    this.registerDomEvent(window, "beforeunload", () => {
+      flushAllTableControllers();
+    });
+    this.registerEvent(this.app.workspace.on("quit", () => {
+      flushAllTableControllers();
+    }));
+    this.registerDomEvent(document, "keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "s") {
+        flushAllTableControllers();
+      }
+    }, true);
     this.registerDomEvent(document, "focusin", () => {
       this.toolbar.hideIfStale();
     });
@@ -11997,6 +12978,7 @@ ${first}`, 0);
     );
   }
   onunload() {
+    flushAllTableControllers();
     this.toolbar?.destroy();
   }
   registerCellNavCommands() {
@@ -12589,9 +13571,17 @@ ${first}`, 0);
   }
   /** 将新的表格源文本写回代码块内部（围栏之间的行） */
   writeBack(el, ctx, newSource) {
-    const view = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
-    if (!view)
-      return;
+    const sourcePath = ctx.sourcePath;
+    let view = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
+    const switched = !!(view && view.file?.path !== sourcePath);
+    if (!view || switched) {
+      const owner = this.app.workspace.getLeavesOfType("markdown").find((leaf) => leaf.view.file?.path === sourcePath);
+      if (!owner) {
+        new import_obsidian6.Notice(t("\u8868\u683C\u6240\u5728\u7B14\u8BB0\u5F53\u524D\u672A\u6253\u5F00\uFF0C\u672C\u6B21\u66F4\u6539\u672A\u5199\u5165", "Vtable: the note containing this table is not open; this change was not saved"));
+        return;
+      }
+      view = owner.view;
+    }
     const editor = view.editor;
     let info = ctx.getSectionInfo(el);
     if (info)
@@ -12600,6 +13590,15 @@ ${first}`, 0);
       info = this.sectionInfoCache.get(el) ?? null;
     if (!info)
       info = this.locateBlockByDom(el, view);
+    if (info && switched) {
+      const fenceOpen = editor.getLine(info.lineStart).startsWith("```");
+      const fenceClose = editor.getLine(info.lineEnd).startsWith("```");
+      const headSame = editor.getLine(info.lineStart + 1).slice(0, 16) === newSource.slice(0, 16);
+      if (!fenceOpen || !fenceClose || !headSame) {
+        new import_obsidian6.Notice(t("\u8868\u683C\u6240\u5728\u7B14\u8BB0\u5185\u5BB9\u5DF2\u53D8\u5316\uFF0C\u672C\u6B21\u66F4\u6539\u672A\u5199\u5165", "Vtable: the note containing this table has changed; this change was not saved"));
+        return;
+      }
+    }
     if (!info) {
       new import_obsidian6.Notice(t("\u65E0\u6CD5\u5B9A\u4F4D\u8868\u683C\u5728\u6587\u6863\u4E2D\u7684\u4F4D\u7F6E\uFF0C\u672C\u6B21\u66F4\u6539\u6682\u672A\u5199\u5165\u6587\u4EF6", "Vtable: table position in the document not found; this change was not written to file"));
       return;
@@ -12610,6 +13609,7 @@ ${first}`, 0);
     const to = { line: info.lineEnd, ch: 0 };
     noteScrollAnchor(el);
     editor.replaceRange(newSource + "\n", from, to);
+    cancelPendingEditorReveal(editor);
     if (scroller && before) {
       const check = () => {
         if (!scroller.isConnected)
