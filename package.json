@@ -1,6 +1,6 @@
 {
   "name": "vtable-plugin",
-  "version": "2.3.2",
+  "version": "2.3.3",
   "description": "",
   "main": "main.js",
   "scripts": {
@@ -19,7 +19,7 @@
     "typescript-eslint": "^8.71.1"
   },
   "dependencies": {
-    "@codemirror/state": "^6.7.6",
+    "@codemirror/state": "6.5.0",
     "@codemirror/view": "^6.38.6"
   }
 }
