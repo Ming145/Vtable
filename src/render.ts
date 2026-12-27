@@ -358,6 +358,144 @@ export function shouldHoldAutoSaveWhileEditing(opts: {
         return opts.focusInEditableCell || opts.focusInImeSink;
 }
 
+/** 行列移动/删除已原地改动 grid 后，旧 DOM td 的 dataset/闭包坐标不再对应新 grid；
+ *  此时严禁把旧 td DOM 反向投影回 grid 或由失焦钩子二次提交（否则会把目标格覆写成原格内容）。 */
+export function shouldProjectDomIntoGrid(gridStructureDirty: boolean): boolean {
+        return !gridStructureDirty;
+}
+
+/** 指针落在表格与 Vtable 控件之外且不在文档编辑器（.cm-editor）内时（如点击顶部「阅读视图」按钮、
+ *  标签栏、移动端导航栏或侧边栏），应在 Obsidian 切换视图/摘除 DOM 前先行落盘未提交编辑。
+ *  打字期间不会触发此类 pointerdown，对 Windows 搜狗防吞字逻辑零影响。 */
+export function shouldFlushOnOutsidePointer(opts: {
+        inEditor: boolean;
+        isVtableUi: boolean;
+        isAnyTable: boolean;
+}): boolean {
+        return !opts.isVtableUi && !opts.isAnyTable && !opts.inEditor;
+}
+
+/** 系统剪贴板写入策略：
+ *  Android WebView 下使用 ClipboardItem（含 Blob/HTML/自定义 MIME）会被 Obsidian Android 当成临时文件流
+ *  ([[temp*.plain]])；改用原生 writeText 纯文本直接写入系统剪贴板（兼容所有外部应用与 Markdown 编辑器）。
+ *  桌面/iPad 维持富文本 ClipboardItem。 */
+export function resolveClipboardWriteStrategy(isAndroidApp: boolean): 'text-only' | 'rich' {
+        return isAndroidApp ? 'text-only' : 'rich';
+}
+
+/** 系统剪贴板读取策略：Android 直接走 readText() 读系统纯文本（避免 clip.read()/ClipboardItem 失败）；
+ *  桌面/iPad 维持富文本 clip.read() 优先、readText() 兜底。 */
+export function resolveClipboardReadStrategy(isAndroidApp: boolean): 'text-only' | 'rich' {
+        return isAndroidApp ? 'text-only' : 'rich';
+}
+
+/** 是否为手机端紧凑屏（平板/iPad 不缩减菜单高度，仅手机端默认只露出前两行并支持上下滑动） */
+export function isCompactPhoneScreen(opts: {
+        isPhone: boolean;
+        isTablet: boolean;
+        viewportW: number;
+        viewportH: number;
+}): boolean {
+        if (opts.isTablet) return false;
+        if (opts.isPhone) return true;
+        return Math.min(opts.viewportW, opts.viewportH) < 600;
+}
+
+/** 计算紧凑菜单前 N 行的完整显示高度（含底内边距缓冲，确保不被截断） */
+export function computeFirstRowsMaxHeight(opts: {
+        rowBottoms: number[];
+        containerTop: number;
+        padBottom: number;
+        maxViewportHeight: number;
+        count?: number;
+}): number {
+        const count = Math.max(1, opts.count ?? 2);
+        if (!opts.rowBottoms.length) return Math.max(80, opts.maxViewportHeight);
+        const idx = Math.min(count, opts.rowBottoms.length) - 1;
+        const raw = Math.ceil(opts.rowBottoms[idx] - opts.containerTop + opts.padBottom + 2);
+        return Math.max(64, Math.min(raw, Math.max(64, opts.maxViewportHeight)));
+}
+
+/** 坐标点是否落在任一文本矩形内（带小量容差 pad） */
+export function isPointInRects(
+        rects: Array<{ left: number; top: number; right: number; bottom: number }>,
+        x: number,
+        y: number,
+        pad = 4,
+): boolean {
+        for (const r of rects) {
+                if (x >= r.left - pad && x <= r.right + pad && y >= r.top - pad && y <= r.bottom + pad) {
+                        return true;
+                }
+        }
+        return false;
+}
+
+/** 双击/双触是否应进入单元格选中态：命中文字区域或双击前已有文字框选时严格禁止选中单元格 */
+export function shouldSelectCellOnDoubleTap(opts: {
+        hitText: boolean;
+        hadTextSelectionBeforeTap: boolean;
+}): boolean {
+        return !opts.hitText && !opts.hadTextSelectionBeforeTap;
+}
+
+/** 紧凑浮层菜单视口钳制定位（默认优先放在选区下方，避开 iPadOS 系统编辑条） */
+export function computePopoverMenuPos(opts: {
+        anchorRect: { left: number; top: number; right: number; bottom: number };
+        menuW: number;
+        menuH: number;
+        viewportW: number;
+        viewportH: number;
+        preferBelow?: boolean;
+        margin?: number;
+        gap?: number;
+}): { left: number; top: number } {
+        const margin = opts.margin ?? 8;
+        const gap = opts.gap ?? 12;
+        const centerX = (opts.anchorRect.left + opts.anchorRect.right) / 2;
+        const rawLeft = centerX - opts.menuW / 2;
+        const maxLeft = Math.max(margin, opts.viewportW - opts.menuW - margin);
+        const left = Math.round(Math.max(margin, Math.min(rawLeft, maxLeft)));
+
+        const preferBelow = opts.preferBelow !== false;
+        const belowTop = opts.anchorRect.bottom + gap;
+        const aboveTop = opts.anchorRect.top - opts.menuH - gap;
+        const fitsBelow = belowTop + opts.menuH <= opts.viewportH - margin;
+        const fitsAbove = aboveTop >= margin;
+
+        let top: number;
+        if (preferBelow) {
+                top = fitsBelow ? belowTop : (fitsAbove ? aboveTop : belowTop);
+        } else {
+                top = fitsAbove ? aboveTop : (fitsBelow ? belowTop : aboveTop);
+        }
+        const maxTop = Math.max(margin, opts.viewportH - opts.menuH - margin);
+        top = Math.round(Math.max(margin, Math.min(top, maxTop)));
+        return { left, top };
+}
+
+/** 移动端框选后是否自动弹出紧凑菜单 */
+export function shouldAutoOpenSelectionMenu(opts: {
+        isMobileOrTablet: boolean;
+        isComposing: boolean;
+        hasRange: boolean;
+        rangeKey: string;
+        lastDismissedKey: string | null;
+        menuAlreadyOpenForKey: string | null;
+}): boolean {
+        if (!opts.isMobileOrTablet || opts.isComposing || !opts.hasRange || !opts.rangeKey) return false;
+        if (opts.lastDismissedKey === opts.rangeKey) return false;
+        if (opts.menuAlreadyOpenForKey === opts.rangeKey) return false;
+        return true;
+}
+
+/** 是否在系统剪贴板 ClipboardItem 中附加自定义 `web ` MIME。
+ *  Android WebView 下附带自定义 `web ` 类型会导致剪贴板暴露为临时文件流（Obsidian 粘成 [[temp*.plain]]），
+ *  故 Android 上仅写标准 text/plain + text/html Blob。 */
+export function shouldIncludeCustomClipboardMime(isAndroidApp: boolean): boolean {
+        return !isAndroidApp;
+}
+
 /** 判断焦点是否已被用户主动移离本表（供 tryInitialFocus 使用）。
  *  核心修复：临时 .vt-ime-sink 是插件自己的输入法承接元素，绝不能判定为“用户移走了焦点”，
  *  否则保存重建期间只要首键落入 imeSink 就会死锁：焦点永久困在不可见 2x2 div、光标消失且浮窗残留。 */
@@ -371,7 +509,7 @@ export function shouldTreatAsUserMovedFocusAway(opts: {
         if (!opts.holder || !opts.holder.isConnected) return false;
         if (opts.table.contains(opts.holder)) return false;
         if (opts.isImeSink) return false;
-        if (opts.holder.closest('.vt-bar, .vt-bottom-bar, .vt-c-strip, .vt-a-strip')) return false;
+        if (opts.holder.closest('.vt-bar, .vt-bottom-bar, .vt-c-strip, .vt-a-strip, .vt-pop-menu')) return false;
         if (!opts.isStealLike) return true;
         return opts.msSinceOutsidePointer < 2000;
 }
@@ -813,6 +951,9 @@ export function renderBlock(
         /** 有编辑写进了内存 grid 但还没落盘（blur 时容器只是被隐藏而非摘除的场景）。
          *  任何一次提交写的都是整张 grid → 提交即清（见 takeOver：true = 内存里有文件上没有的内容） */
         let pendingDirty = false;
+        /** moveCol/moveRow/deleteRow 原地修改 grid 后置 true：旧 DOM td 坐标已失效，
+         *  禁止 blur/flush/takeOver 再把旧 DOM 投影进新 grid 或触发二次提交 */
+        let gridStructureDirty = false;
         /** 问题1：最近一次已写回文件的源码——逐字落盘据此去重（内容未变不重渲染） */
         let lastCommittedSource = source;
         // 带焦点恢复请求的提交（逐字落盘 / 行列操作 / 结构按钮…）都会在重建期间出现焦点空窗
@@ -1026,6 +1167,7 @@ export function renderBlock(
         };
 
         const flushActiveCell = () => {
+                if (!shouldProjectDomIntoGrid(gridStructureDirty)) return;
                 let active = document.activeElement as HTMLElement | null;
                 if (!active?.matches('td') || !table.contains(active)) {
                         // 问题6：焦点在浮窗弹出条上 → 仍投影浮窗引用的那一格
@@ -1060,6 +1202,7 @@ export function renderBlock(
          *  blur 已把编辑投影进 grid/pendingDirty，这里必须无条件落盘，否则内容只存在即将
          *  销毁的实例内存里（用户表现为"切阅读模式后刚才打的字没了"）。 */
         const flushCommit = () => {
+                if (!shouldProjectDomIntoGrid(gridStructureDirty)) return;
                 // 问题1：还挂着待落盘的逐字输入 → 立刻写，不等停顿节流窗口 / 连续拼字保护窗口
                 flushInputCommit(true);
                 if (table.isConnected) {
@@ -1128,6 +1271,7 @@ export function renderBlock(
          *  内容也已在内存 grid 里，不再依赖"layout-change 时还能读到 td DOM"。
          *  上一版丢字的真正原因：layout-change 时 td 已被摘除，flushActiveCell 读不到 DOM。 */
         const projectActiveCellNow = () => {
+                if (!shouldProjectDomIntoGrid(gridStructureDirty)) return;
                 let active = document.activeElement as HTMLElement | null;
                 if (!active?.matches('td') || !table.contains(active)) {
                         // 问题6：焦点在浮窗弹出条上（字号滑条拖动中）→ 仍投影浮窗引用的那一格
@@ -1173,7 +1317,7 @@ export function renderBlock(
                         window.clearTimeout(inputCommitTimer);
                         inputCommitTimer = null;
                 }
-                if (!table.isConnected) {
+                if (!table.isConnected || !shouldProjectDomIntoGrid(gridStructureDirty)) {
                         inputCommitFirstAt = 0;
                         return;
                 }
@@ -1216,6 +1360,7 @@ export function renderBlock(
                 commit(true);
         };
         const queueInputCommit = () => {
+                if (!shouldProjectDomIntoGrid(gridStructureDirty)) return;
                 projectActiveCellNow(); // 每字符：先进内存 grid（不重渲染）
                 const inComp = !!(imeSink && imeSinkComposing) || isStrictComposingWithin(table);
                 const focusInEditableCell = isFocusedInEditableCell();
@@ -1315,7 +1460,10 @@ export function renderBlock(
                                         ? { r: focus.r, c: focus.c, caretAtEnd: false }
                                         : { r: focusedR, c: focusedC, caretAtEnd: false };
                                 // flush 已在 onDragStart（拖动开始、DOM/grid 同序时）完成；
-                                // 此处不可再 flush——moveCol/moveRow 已执行，td dataset 还是旧坐标，会把内容写错格
+                                // 此处不可再 flush——moveCol/moveRow 已执行，td dataset 还是旧坐标，
+                                // 置 gridStructureDirty 拦截随后的 blur/flush/takeOver 反向覆写新 grid
+                                gridStructureDirty = true;
+                                pendingDirty = false;
                                 onCommit(serialize(data));
                         },
                 });
@@ -1572,6 +1720,16 @@ export function renderBlock(
                 }, grid, anchorIndex);
 
         const renderSel = (extra?: SelRect) => {
+                const hasSel = selRects.length > 0 || !!extra;
+                wrap.classList.toggle('vt-has-sel', hasSel);
+                if (hasSel) {
+                        // 互斥规则：进入/持有单元格选中态时，严禁同时存在文字框选态
+                        const dom = window.getSelection();
+                        if (dom && !dom.isCollapsed && dom.rangeCount > 0 && table.contains(dom.getRangeAt(0).startContainer)) {
+                                dom.removeAllRanges();
+                        }
+                        if (activeCompactMenu?.autoOpened) closeCompactCellMenu();
+                }
                 // 选区归属跟踪：有选区时记为命令兜底控制器，清空时交还
                 if (selRects.length) selectionOwner = controller;
                 else if (!extra && selectionOwner === controller) selectionOwner = null;
@@ -1767,6 +1925,25 @@ export function renderBlock(
         // 点击表格之外（编辑器正文/侧栏/标签页/任何位置）→ 强制清光所有浮在页面上的东西：
         // 选框 + 浮动工具条。仅表格自身与它挂的 UI（工具条/菜单/弹窗/拖动把手/拖影）除外。
         // （旧版"点编辑器之外不打断选区"→ 选框经常残留不消失，用户要求强制清理）
+        const flushPendingOnLeave = () => {
+                if (!shouldProjectDomIntoGrid(gridStructureDirty) || !el.isConnected) return;
+                projectActiveCellNow();
+                flushDiagZone();
+                if (inputCommitTimer != null) {
+                        window.clearTimeout(inputCommitTimer);
+                        inputCommitTimer = null;
+                }
+                inputCommitFirstAt = 0;
+                if (!pendingDirty) return;
+                const next = serialize(data);
+                if (next === lastCommittedSource) {
+                        pendingDirty = false;
+                        return;
+                }
+                pendingDirty = false;
+                // 不带 keepFocus：用户正在离开表格（如点「阅读视图」按钮），不要把焦点拉回表格
+                commit(false);
+        };
         let pardonRibbon = false; // 最近一次指针落点在侧栏（2026-11-13：侧边栏赦免，focusout 消费即焚）
         const onOutsidePointer = (e: PointerEvent) => {
                 if (!el.isConnected) { // 表格已销毁：自摘防监听器泄漏
@@ -1774,17 +1951,27 @@ export function renderBlock(
                         return;
                 }
                 const t = e.target as Element | null;
-                pardonRibbon = !!(t && !el.contains(t) && t.closest?.('.workspace-ribbon')); // 侧栏按钮列赦免（选区保住，后续命令可用）
-                if (!t || el.contains(t)
-                        || t.closest?.('.vt-bar, .vt-bottom-bar, .vt-c-strip, .vt-a-strip, .vt-drag-grip, .vt-ghost, .vt-sort-pill, .menu, .modal, .modal-container, .suggestion-container, .workspace-ribbon, .prompt')) return;
+                const isRibbon = !!(t && !el.contains(t) && t.closest?.('.workspace-ribbon'));
+                pardonRibbon = isRibbon; // 侧栏按钮列赦免（选区保住，后续命令可用）
+                const isVtableUi = !!t?.closest?.('.vt-bar, .vt-bottom-bar, .vt-c-strip, .vt-a-strip, .vt-pop-menu, .vt-drag-grip, .vt-ghost, .vt-sort-pill, .vt-edge-bar, .vt-fill-handle, .vt-fill-dots, .vt-fill-menu, .vt-rc-handle, .menu, .modal, .modal-container, .suggestion-container, .prompt');
+                const isAnyTable = !!t?.closest?.('.vtable-container');
+                const inEditor = !!t?.closest?.('.cm-editor');
+                if (!t || el.contains(t)) return;
+                // 点击编辑区外外壳（阅读视图切换按钮、标签栏、移动端导航栏、侧栏按钮等）：
+                // 在视图切换/容器脱离前先把未落盘编辑写回（对 .cm-editor 内点击正文不干预，对打字全程无影响）
+                if (shouldFlushOnOutsidePointer({ inEditor, isVtableUi, isAnyTable })) {
+                        flushPendingOnLeave();
+                }
+                if (isVtableUi || isRibbon) return;
                 // 2026-12-15 用户报「换行等操作后退出编辑状态」（多表文稿的成因）：每张表各挂一个本监听——
                 // 点的是「别的 Vtable 表格」时，其它表的监听会把模块级「表外点击时刻」刷新，导致 2 秒内
                 // 本表写回后的焦点恢复被误判为"用户刚点过表外"而放弃 → 焦点落回页面。
                 // 点在任何 Vtable 表格内都不算表外
-                if (t.closest?.('.vtable-container')) return;
+                if (isAnyTable) return;
                 // 登记表外点击时刻（配套模块级 revive 回退链）：表外点击引发的 widget 重建不得抢回焦点
                 lastOutsidePointerAt = Date.now();
                 clearSelection();
+                closeCompactCellMenu();
                 toolbar.hide();
         };
         document.addEventListener('pointerdown', onOutsidePointer, true);
@@ -1988,7 +2175,7 @@ export function renderBlock(
                 // 例外（2026-11-13 TA：侧边栏赦免）：null 且最近指针落点在侧栏（点击 ribbon 按钮
                 // 的 div 不获焦 → blur 拿不到去向）→ 保选区；真点表外由 onOutsidePointer 兜底清理
                 if (related && (el.contains(related)
-                        || related.closest('.vt-bar, .vt-bottom-bar, .vt-c-strip, .vt-a-strip, .vt-drag-grip, .vt-ghost, .vt-sort-pill, .menu, .modal, .modal-container, .suggestion-container, .workspace-ribbon, .prompt'))) return;
+                        || related.closest('.vt-bar, .vt-bottom-bar, .vt-c-strip, .vt-a-strip, .vt-pop-menu, .vt-drag-grip, .vt-ghost, .vt-sort-pill, .menu, .modal, .modal-container, .suggestion-container, .workspace-ribbon, .prompt'))) return;
                 if (!related && pardonRibbon) {
                         pardonRibbon = false; // 消费即焚：仅本次点击引发的 null blur 赦免
                         return;
@@ -2046,7 +2233,38 @@ export function renderBlock(
                 window.addEventListener('pointercancel', gestureUp);
         };
 
-        // 1d：快速双击/双触同一格 → 选中该格（桌面与移动端一致）
+        // 互斥判定：记录本次 pointerdown 之前是否已有格内文字选区，以及点击是否落在文字区域
+        let hadTextSelBeforeTap = false;
+        const isPointOnCellText = (td: HTMLElement, x: number, y: number): boolean => {
+                try {
+                        const rects: Array<{ left: number; top: number; right: number; bottom: number }> = [];
+                        const walker = document.createTreeWalker(td, NodeFilter.SHOW_TEXT);
+                        let node: Node | null;
+                        while ((node = walker.nextNode())) {
+                                if (!node.nodeValue || !node.nodeValue.trim()) continue;
+                                const range = document.createRange();
+                                range.selectNodeContents(node);
+                                for (const r of Array.from(range.getClientRects())) {
+                                        if (r.width > 0.5 && r.height > 0.5) rects.push(r);
+                                }
+                        }
+                        for (const el of Array.from(td.querySelectorAll<HTMLElement>('img, input[type="checkbox"]'))) {
+                                const r = el.getBoundingClientRect();
+                                if (r.width > 0.5 && r.height > 0.5) rects.push(r);
+                        }
+                        if (!rects.length) return false;
+                        return isPointInRects(rects, x, y, 4);
+                } catch {
+                        return false;
+                }
+        };
+        wrap.addEventListener('pointerdown', (e) => {
+                if (e.button !== 0) return;
+                const dom = window.getSelection();
+                hadTextSelBeforeTap = !!(dom && !dom.isCollapsed && dom.rangeCount > 0 && table.contains(dom.getRangeAt(0).startContainer));
+        }, true);
+
+        // 1d：快速双击/双触同一格空白处 → 选中该格；双击文字区域或已有文字选区 → 保留文字框选，不进入单元格选中
         wrap.addEventListener('pointerup', (e) => {
                 if (e.button !== 0) return;
                 if (selGesture) return; // 手势收尾的 up 由 window 监听处理
@@ -2062,11 +2280,11 @@ export function renderBlock(
                         && Math.abs(e.clientY - lastTap.y) < 30
                         && lastTap.r === r && lastTap.c === c) {
                         lastTap = null;
-                        // 2026-10-19 用户报「移动端双击选中不能用了」：此前这里加过
-                        // "activeElement===td 则 return（留给原生选词）"的防御——但该防御
-                        // 误伤所有真双击（第一击必然聚焦 td，第二击时恒 activeElement===td）
-                        // → 1d 双击选中被整体吞掉。D 案（1.2s 后再点同格浮窗消失）走的是
-                        // 单击路径（>350ms 不进本分支），与此 return 无关——删除恢复 1d
+                        const hitText = isPointOnCellText(td, e.clientX, e.clientY);
+                        if (!shouldSelectCellOnDoubleTap({ hitText, hadTextSelectionBeforeTap: hadTextSelBeforeTap })) {
+                                // 双击在文字区或已有文字框选：不触发单元格选中态
+                                return;
+                        }
                         const dom = window.getSelection();
                         if (dom && !dom.isCollapsed) dom.removeAllRanges();
                         selRects.push(normCell(r, c));
@@ -2631,7 +2849,7 @@ export function renderBlock(
         const toolbarBind = (td: HTMLElement, r: number, c: number, rebind: boolean) => {
                 const args = [td, data, r, c, toolbarCommit, flushActiveCell,
                         () => onConvertToMd(grid), () => onConvertToHtml(grid), selOps, toolbarSyncCell,
-                        toolbarQueueInput, toolbarFlushInput, toolbarRefocus] as const;
+                        toolbarQueueInput, toolbarFlushInput, toolbarRefocus, projectActiveCellNow] as const;
                 if (rebind) toolbar.rebind(...args);
                 else toolbar.show(...args);
         };
@@ -2642,8 +2860,13 @@ export function renderBlock(
                 showEditingUi();
                 updateEdgeBars();
                 syncFillHandle();
-                if (Platform.isDesktop && !settings.enableDesktopToolbar) return;
-                if ((Platform.isMobile || Platform.isTablet) && !settings.enableMobileToolbar) return;
+                if (Platform.isDesktop) {
+                        if (!settings.enableDesktopToolbar) return;
+                        toolbar.setBottomBar((settings.desktopToolbarStyle ?? 'floating') === 'bottom');
+                } else {
+                        if (!settings.enableMobileToolbar) return;
+                        toolbar.setBottomBar((settings.mobileToolbarStyle ?? 'floating') === 'bottom');
+                }
                 toolbarBind(td, r, c, false);
         };
         /** 问题1：选框在场 ⇒ 浮窗在场。浮窗原本只随 td focus 挂载：没聚焦任何格就直接
@@ -2789,7 +3012,7 @@ export function renderBlock(
                 refresh: refreshFormulaCells,
                 get handedOver() { return handoverOut; },
                 takeOver: (incoming: string): string | null => {
-                        if (!pendingDirty) return null;
+                        if (!shouldProjectDomIntoGrid(gridStructureDirty) || !pendingDirty) return null;
                         const mine = serialize(data);
                         if (sameSource(mine, incoming)) return null; // 脏标记只是没清：内容与文件一致
                         // 文件必须还是我上次写回的样子，否则是外部改动（撤销 / 别处编辑）→ 以文件为准
@@ -3057,6 +3280,8 @@ export function renderBlock(
                                         };
 
                         td.addEventListener('blur', (e) => {
+                                // 行列移动/删除已改变 grid 顺序：本实例 td 坐标已过期，跳过投影与二次提交
+                                if (!shouldProjectDomIntoGrid(gridStructureDirty)) return;
                                 // 问题6：焦点落进本表浮窗的弹出条（颜色输入框 / 字号滑条拿走了焦点）——这是
                                 // 在用工具，不是离表。旧路径把它当离表：退出 wysiwyg、hide 浮窗 → closePopups
                                 // 把滑条本身销毁，托条一碰就断、根本拖不了。这里只把编辑内容投影进 grid：
@@ -3275,6 +3500,8 @@ export function renderBlock(
                                         if (grid.length > 1) {
                                                 flushActiveCell();
                                                 deleteRow(grid, focusedR);
+                                                gridStructureDirty = true;
+                                                pendingDirty = false;
                                                 pendingFocusRestore = { r: Math.min(focusedR, grid.length - 1), c: focusedC, caretAtEnd: false };
                                                 onCommit(serialize(data));
                                         }
@@ -3385,22 +3612,155 @@ export function renderBlock(
                                 const inSelection = selRects.some(rc => rectContains(rc, r, c));
                                 // 6b：右键点在选区内 → 菜单按选区批量执行；点在选区外 → 清空选区走单格菜单
                                 if (selRects.length && !inSelection) clearSelection();
-                                // 格内文字选区捕获（样式类命令的选区目标，2026-11-04）：右键不破坏 DOM 选区
-                                // （pointerdown 对非左键早退），此刻选区仍在 → 落源码域偏移，菜单交互期间不失效。
-                                // 选框批量优先：右键点在选区内时不捕获（与浮窗 fmt 的分流顺序一致）
+                                // 格内文字选区捕获（样式类命令的选区目标，2026-11-04）：
+                                // 使用 projectActiveCellNow() 而非 flushActiveCell()，避免 pendingDirty=true 时
+                                // 长按弹菜单瞬间触发整表 replaceRange 重建导致失焦与选区丢失
                                 let textSel: { a: number; b: number } | null = null;
                                 if (!inSelection && isWysiwyg(td)) {
-                                        flushActiveCell(); // 先收未投影输入（只投影不重建 DOM，选区不破坏）
+                                        projectActiveCellNow();
                                         const sr = selectionSourceRange(td);
                                         if (sr && sr.b > sr.a) textSel = { a: sr.a, b: sr.b };
                                 }
+                                let anchorRect: { left: number; top: number; right: number; bottom: number } | null = null;
+                                const domSel = window.getSelection();
+                                if (!inSelection && domSel && domSel.rangeCount > 0 && !domSel.isCollapsed && td.contains(domSel.getRangeAt(0).startContainer)) {
+                                        const rr = domSel.getRangeAt(0).getBoundingClientRect();
+                                        if (rr.width > 0 || rr.height > 0) anchorRect = { left: rr.left, top: rr.top, right: rr.right, bottom: rr.bottom };
+                                }
+                                const inPlaceApply = (rr: number, cc: number, nextSrc: string, caret: number, sel?: { a: number; b: number }) => {
+                                        suppressAutoMenuUntil = Date.now() + 700;
+                                        const cellTd = cellMap[rr]?.[cc];
+                                        if (cellTd && cellTd.isConnected && isWysiwyg(cellTd)) {
+                                                resyncCellFromSource(cellTd, nextSrc);
+                                                if (sel) {
+                                                        setRangeAtSourceOffsets(cellTd, sel.a, sel.b);
+                                                        lastCaretRC = { r: rr, c: cc };
+                                                        lastCaretOffset = sel.a;
+                                                        lastCaretEnd = sel.b;
+                                                        syncTableFocusCaret(rr, cc);
+                                                } else {
+                                                        const off = Math.min(caret, nextSrc.length);
+                                                        placeCaretAtSourceOffset(cellTd, off);
+                                                        lastCaretRC = { r: rr, c: cc };
+                                                        lastCaretOffset = off;
+                                                        lastCaretEnd = null;
+                                                        syncTableFocusCaret(rr, cc);
+                                                }
+                                        } else if (cellTd && cellTd.isConnected) {
+                                                populateCell(cellTd, nextSrc, grid, sourcePath, resolveImage, onTodoToggle(rr, cc), handleOpenLink);
+                                                cellTd.dataset.vtView = 'view';
+                                                scheduleMathRender(cellTd);
+                                        }
+                                        pendingDirty = true;
+                                        queueInputCommit();
+                                };
                                 showCellMenu(e, data, r, c, toolbar, flushActiveCell, (shift?: FocusShift) => {
                                         applyFocusRestore(shift?.dr ?? 0, shift?.dc ?? 0, shift?.resetCaret ?? false);
                                         onCommit(serialize(data));
-                                }, setMode, inSelection ? selOps : null, settings, obsidianCommand, textSel, td, onPickColor);
+                                }, setMode, inSelection ? selOps : null, settings, obsidianCommand, textSel, td, onPickColor, {
+                                        projectCell: projectActiveCellNow,
+                                        applyInPlace: inPlaceApply,
+                                        useCompactPopover: Platform.isMobile || Platform.isTablet,
+                                        anchorRect,
+                                });
                         });
                 });
         });
+
+        let suppressAutoMenuUntil = 0;
+        // 移动端（手机 + iPad）统一：框选格内文字范围后自动弹出紧凑浮层菜单（置于选区下方，避开 iPadOS 系统编辑条）
+        if (Platform.isMobile || Platform.isTablet) {
+                let selMenuTimer: number | null = null;
+                let lastDismissedSelKey: string | null = null;
+                const onMobileSelectionChange = () => {
+                        if (!el.isConnected || !table.isConnected) {
+                                if (selMenuTimer !== null) window.clearTimeout(selMenuTimer);
+                                document.removeEventListener('selectionchange', onMobileSelectionChange);
+                                return;
+                        }
+                        if (Date.now() < suppressAutoMenuUntil) return;
+                        if (selMenuTimer !== null) window.clearTimeout(selMenuTimer);
+                        selMenuTimer = window.setTimeout(() => {
+                                selMenuTimer = null;
+                                if (!table.isConnected || Date.now() < suppressAutoMenuUntil) return;
+                                const domSel = window.getSelection();
+                                if (!domSel || domSel.rangeCount === 0 || domSel.isCollapsed) {
+                                        lastDismissedSelKey = null;
+                                        if (activeCompactMenu?.autoOpened) closeCompactCellMenu();
+                                        return;
+                                }
+                                // 互斥规则：已有单元格选中态时，严禁触发文字框选菜单，并清掉误选文本范围
+                                if (selRects.length > 0) {
+                                        if (table.contains(domSel.getRangeAt(0).startContainer)) domSel.removeAllRanges();
+                                        if (activeCompactMenu?.autoOpened) closeCompactCellMenu();
+                                        return;
+                                }
+                                const range = domSel.getRangeAt(0);
+                                const startEl = range.startContainer.nodeType === 1
+                                        ? (range.startContainer as HTMLElement)
+                                        : range.startContainer.parentElement;
+                                const td = startEl?.closest?.('td');
+                                if (!td || !table.contains(td) || !isWysiwyg(td)) return;
+                                if (!td.contains(range.endContainer)) return;
+                                if (isImeBusyCell(td)) return;
+                                const { r, c } = tdCoords(td);
+                                if (r < 0 || c < 0 || !grid[r]?.[c] || isDiag(grid[r][c])) return;
+                                projectActiveCellNow();
+                                const sr = selectionSourceRange(td);
+                                if (!sr || sr.b <= sr.a) return;
+                                const rangeKey = `${r}:${c}:${sr.a}:${sr.b}`;
+                                if (!shouldAutoOpenSelectionMenu({
+                                        isMobileOrTablet: true,
+                                        isComposing: isImeBusyCell(td),
+                                        hasRange: true,
+                                        rangeKey,
+                                        lastDismissedKey: lastDismissedSelKey,
+                                        menuAlreadyOpenForKey: activeCompactMenu?.rangeKey ?? null,
+                                })) return;
+                                const rr = range.getBoundingClientRect();
+                                const tr = td.getBoundingClientRect();
+                                const anchorRect = (rr.width > 0 || rr.height > 0)
+                                        ? { left: rr.left, top: rr.top, right: rr.right, bottom: rr.bottom }
+                                        : { left: tr.left, top: tr.top, right: tr.right, bottom: tr.bottom };
+                                const inPlaceApply = (rr2: number, cc2: number, nextSrc: string, caret: number, sel?: { a: number; b: number }) => {
+                                        suppressAutoMenuUntil = Date.now() + 700;
+                                        const cellTd = cellMap[rr2]?.[cc2];
+                                        if (cellTd && cellTd.isConnected && isWysiwyg(cellTd)) {
+                                                resyncCellFromSource(cellTd, nextSrc);
+                                                if (sel) {
+                                                        setRangeAtSourceOffsets(cellTd, sel.a, sel.b);
+                                                        lastCaretRC = { r: rr2, c: cc2 };
+                                                        lastCaretOffset = sel.a;
+                                                        lastCaretEnd = sel.b;
+                                                        syncTableFocusCaret(rr2, cc2);
+                                                } else {
+                                                        const off = Math.min(caret, nextSrc.length);
+                                                        placeCaretAtSourceOffset(cellTd, off);
+                                                        lastCaretRC = { r: rr2, c: cc2 };
+                                                        lastCaretOffset = off;
+                                                        lastCaretEnd = null;
+                                                        syncTableFocusCaret(rr2, cc2);
+                                                }
+                                        }
+                                        pendingDirty = true;
+                                        queueInputCommit();
+                                };
+                                showCellMenu(null, data, r, c, toolbar, flushActiveCell, (shift?: FocusShift) => {
+                                        applyFocusRestore(shift?.dr ?? 0, shift?.dc ?? 0, shift?.resetCaret ?? false);
+                                        onCommit(serialize(data));
+                                }, setMode, null, settings, obsidianCommand, { a: sr.a, b: sr.b }, td, onPickColor, {
+                                        projectCell: projectActiveCellNow,
+                                        applyInPlace: inPlaceApply,
+                                        useCompactPopover: true,
+                                        anchorRect,
+                                        autoOpened: true,
+                                        rangeKey,
+                                        onDismiss: () => { lastDismissedSelKey = rangeKey; },
+                                });
+                        }, 320);
+                };
+                document.addEventListener('selectionchange', onMobileSelectionChange);
+        }
 
         applyModeStyles(wrap, table, data, hsBar);
         bindRcResizeHandles(table, data, false, () => {}, settings.enableRcScale, settings.rcMinColWidth, settings.rcMinRowHeight);
@@ -3502,6 +3862,8 @@ export function renderBlock(
                 const td = cellMap[fr]?.[fc];
                 if (td && ((Platform.isDesktop && settings.enableDesktopToolbar)
                         || ((Platform.isMobile || Platform.isTablet) && settings.enableMobileToolbar))) {
+                        const style = Platform.isDesktop ? settings.desktopToolbarStyle : settings.mobileToolbarStyle;
+                        toolbar.setBottomBar((style ?? 'floating') === 'bottom');
                         // 接线同 showBarForCell（toolbarCommit / toolbarSyncCell）：缺 syncCell 时
                         // 片段格式化的 resync 会空跑，后续投影把旧 DOM 覆盖回 grid（写入丢 <i>/<b> 的根因）
                         toolbarBind(td, fr, fc, false);
@@ -4358,9 +4720,9 @@ type MenuCtx = {
         td: HTMLElement | null;
         /** 取色弹窗入口（pickColor 单格降级用；renderBlock 的 onPickColor 透传） */
         onPickColor: ((initial: string, cb: (color: string | null) => void) => void) | null;
-        /** 片段级源码变换（文字选区目标）：变源码 → 原地重投 → 光标落片段尾后 → 提交。
-         *  返回 null 或源码无变化 = 不提交（与 commitSel 同护栏） */
-        applyFragment: (fn: (src: string) => { next: string; caret: number } | null) => void;
+        /** 片段级源码变换（文字选区目标）：变源码 → 原地重投 → 保留选区或光标落片段尾后 → 延迟落盘（编辑态不重建）。
+         *  返回 null 或源码无变化 = 不动作 */
+        applyFragment: (fn: (src: string) => { next: string; caret: number; sel?: { a: number; b: number } } | null) => void;
 };
 
 type MenuAction = {
@@ -4429,24 +4791,69 @@ function unpackVtCells(json: string): string[][] | null {
         }
 }
 
-/** 写入系统剪贴板（2026-12-17 用户要求右键菜单「后台直接接系统」）：
- *  纯文本 + 带格式网页文本 + Vtable 源码原文一次写全；宿主不支持多类型写入时退回纯文本 */
+/** 写入系统剪贴板（所有设备均走真实系统剪贴板，确保与外部应用互通）：
+ *  - Android：直接走 navigator.clipboard.writeText(plain)（写入原生 ClipData.newPlainText，
+ *    杜绝 ClipboardItem 在 Obsidian Android 里被粘成 [[temp*.plain]]）；失败回退 execCommand('copy')。
+ *  - 桌面/iPad：一次写全纯文本 + 带格式网页文本 + Vtable 源码原文，失败回退 writeText。 */
 function writeSystemClipboard(plain: string, html: string, vtCells: string): void {
         const clip = navigator.clipboard;
-        const fallback = () => {
+        const legacyCopy = (): boolean => {
+                const prevActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
                 try {
-                        void clip?.writeText?.(plain)?.catch?.(() => { /* 剪贴板失败静默 */ });
-                } catch { /* 环境无 clipboard API */ }
+                        const ta = document.body.createEl('textarea');
+                        ta.value = plain;
+                        ta.setAttribute('readonly', '');
+                        ta.setCssProps({ position: 'fixed', opacity: '0', left: '-9999px', top: '0' });
+                        ta.focus();
+                        ta.select();
+                        const ok = compatExecCommand(document, 'copy');
+                        ta.remove();
+                        if (prevActive && prevActive.isConnected) prevActive.focus();
+                        return !!ok;
+                } catch {
+                        if (prevActive && prevActive.isConnected) prevActive.focus();
+                        return false;
+                }
         };
-        if (!clip || typeof clip.write !== 'function' || typeof ClipboardItem === 'undefined') { fallback(); return; }
+        const writePlainOnly = (notifyOnFail: boolean) => {
+                const onFail = () => {
+                        const ok = legacyCopy();
+                        if (!ok && notifyOnFail) {
+                                new Notice(t('写入系统剪贴板失败（可能未授权）', 'Failed to write system clipboard'));
+                        }
+                };
+                if (!clip || typeof clip.writeText !== 'function') {
+                        onFail();
+                        return;
+                }
+                try {
+                        const p = clip.writeText(plain);
+                        void p?.catch?.(() => onFail());
+                } catch {
+                        onFail();
+                }
+        };
+        if (resolveClipboardWriteStrategy(Platform.isAndroidApp) === 'text-only') {
+                writePlainOnly(true);
+                return;
+        }
+        if (!clip || typeof clip.write !== 'function' || typeof ClipboardItem === 'undefined') {
+                writePlainOnly(false);
+                return;
+        }
         try {
+                if (!shouldIncludeCustomClipboardMime(Platform.isAndroidApp)) {
+                        writePlainOnly(true);
+                        return;
+                }
                 void clip.write([new ClipboardItem({ 'text/plain': plain, 'text/html': html, [VTABLE_CELLS_MIME]: vtCells })])
-                        .catch(() => fallback());
-        } catch { fallback(); }
+                        .catch(() => writePlainOnly(false));
+        } catch {
+                writePlainOnly(false);
+        }
 }
 
-/** 复制菜单位置（选区 → 所选各格；单格 → 格内容）到系统剪贴板。
- *  过去只写一份「剥掉标签的纯文本」→ 带格式的文字粘到别的格就成了纯文本（2026-12-17 用户报）。 */
+/** 复制菜单位置（选区 → 所选各格；单格 → 格内容）到系统剪贴板（全平台互通）。 */
 function copyCtxToClipboard(ctx: MenuCtx): void {
         const srcCells: string[][] = [];
         // 2026-12-20 用户要求：右键时格内框选了文字 → 复制/剪切的是这段局部（与样式命令的目标一致），不是整格。
@@ -4562,19 +4969,28 @@ function applyClipboardHtml(ctx: MenuCtx, html: string): boolean {
         return true;
 }
 
-/** 粘贴菜单：读系统剪贴板（2026-12-17 用户要求右键菜单「后台直接接系统」）。
- *  读取顺序 = Vtable 自己复制/剪切的「源码原文」（格式与全部语法精确还原）
- *  → 带格式网页文本（保留加粗等）→ 纯文本（既有规则）。宿主不支持多类型读取时退回纯文本 */
+/** 粘贴菜单：所有平台统一直接读取真实系统剪贴板（与外部应用完全互通）。
+ *  - Android：直接调用 navigator.clipboard.readText()（避免 clip.read()/ClipboardItem 失败或空读）；
+ *  - 桌面/iPad：优先 clip.read()（Vtable 源码原文 → HTML → 纯文本），不支持或失败时退回 readText()。 */
 function pasteCtxFromClipboard(ctx: MenuCtx): void {
         const clip = navigator.clipboard;
         const byText = () => {
-                void clip?.readText?.()?.then((text) => {
+                if (!clip || typeof clip.readText !== 'function') {
+                        new Notice(t('无法读取剪贴板（当前环境不支持）', 'Cannot read clipboard (unsupported)'));
+                        return;
+                }
+                void clip.readText().then((text) => {
                         if (text) applyClipboardText(ctx, text);
+                        else new Notice(t('剪贴板为空', 'Clipboard is empty'));
                 }).catch(() => {
                         new Notice(t('无法读取剪贴板（可能未授权）', 'Cannot read clipboard (permission denied)'));
                 });
         };
-        if (!clip || typeof clip.read !== 'function' || typeof ClipboardItem === 'undefined') { byText(); return; }
+        if (resolveClipboardReadStrategy(Platform.isAndroidApp) === 'text-only'
+                || !clip || typeof clip.read !== 'function' || typeof ClipboardItem === 'undefined') {
+                byText();
+                return;
+        }
         void clip.read().then(async (items) => {
                 for (const item of items) {
                         const types = item.types ?? [];
@@ -4638,7 +5054,8 @@ function wrapCtx(ctx: MenuCtx, tag: string): void {
         const { a, b } = ctx.textSel;
         ctx.applyFragment((src) => {
                 const wrapped = toggleWrapTag(src.slice(a, b), tag);
-                return { next: src.slice(0, a) + wrapped + src.slice(b), caret: a + wrapped.length };
+                const end = a + wrapped.length;
+                return { next: src.slice(0, a) + wrapped + src.slice(b), caret: end, sel: { a, b: end } };
         });
 }
 
@@ -4649,7 +5066,8 @@ function codeCtx(ctx: MenuCtx): void {
         const { a, b } = ctx.textSel;
         ctx.applyFragment((src) => {
                 const wrapped = toggleWrapMd(src.slice(a, b), '`');
-                return { next: src.slice(0, a) + wrapped + src.slice(b), caret: a + wrapped.length };
+                const end = a + wrapped.length;
+                return { next: src.slice(0, a) + wrapped + src.slice(b), caret: end, sel: { a, b: end } };
         });
 }
 
@@ -4660,7 +5078,8 @@ function clearFormatCtx(ctx: MenuCtx): void {
         const { a, b } = ctx.textSel;
         ctx.applyFragment((src) => {
                 const stripped = stripInlineFormat(src.slice(a, b));
-                return { next: src.slice(0, a) + stripped + src.slice(b), caret: a + stripped.length };
+                const end = a + stripped.length;
+                return { next: src.slice(0, a) + stripped + src.slice(b), caret: end, sel: { a, b: end } };
         });
 }
 
@@ -4889,8 +5308,205 @@ function buildCellMenu(settings: VtSettings, ctx: MenuCtx, obsidianCommand: (cmd
         return menu;
 }
 
+type ActiveCompactMenu = {
+        el: HTMLElement;
+        autoOpened: boolean;
+        rangeKey: string | null;
+        cleanup: () => void;
+};
+let activeCompactMenu: ActiveCompactMenu | null = null;
+
+function closeCompactCellMenu(notifyDismiss = false) {
+        if (!activeCompactMenu) return;
+        const cur = activeCompactMenu;
+        activeCompactMenu = null;
+        cur.cleanup();
+        cur.el.remove();
+        if (notifyDismiss) {
+                cur.el.dispatchEvent(new Event('vt-dismiss'));
+        }
+}
+
+function showCompactCellMenu(
+        settings: VtSettings,
+        ctx: MenuCtx,
+        obsidianCommand: (cmdId: string) => { name: string; run: () => void } | null,
+        anchorRect: { left: number; top: number; right: number; bottom: number },
+        opts?: { autoOpened?: boolean; rangeKey?: string | null; onDismiss?: () => void },
+) {
+        closeCompactCellMenu(false);
+        const pop = document.body.createDiv({ cls: 'vt-pop-menu' });
+        let lastTouchAt = 0;
+
+        const bindItemPress = (el: HTMLElement, fn: () => void) => {
+                const run = () => {
+                        document.body.dataset.vtBarClick = '1';
+                        window.setTimeout(() => { delete document.body.dataset.vtBarClick; }, 250);
+                        // 先在当前手势上下文同步执行动作（确保 Android navigator.clipboard writeText/readText 拥有有效 user activation），再移除菜单
+                        try {
+                                fn();
+                        } finally {
+                                closeCompactCellMenu(false);
+                                opts?.onDismiss?.();
+                        }
+                };
+                let touchStartX = 0;
+                let touchStartY = 0;
+                let touchMoved = false;
+                el.addEventListener('touchstart', (ev) => {
+                        const pt = ev.touches[0];
+                        touchStartX = pt?.clientX ?? 0;
+                        touchStartY = pt?.clientY ?? 0;
+                        touchMoved = false;
+                        document.body.dataset.vtBarClick = '1';
+                        window.setTimeout(() => { delete document.body.dataset.vtBarClick; }, 350);
+                }, { passive: true });
+                el.addEventListener('touchmove', (ev) => {
+                        const pt = ev.touches[0];
+                        if (!pt) return;
+                        if (Math.hypot(pt.clientX - touchStartX, pt.clientY - touchStartY) > 8) touchMoved = true;
+                }, { passive: true });
+                el.addEventListener('touchend', (ev) => {
+                        if (touchMoved) return;
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        lastTouchAt = Date.now();
+                        run();
+                }, { passive: false });
+                el.addEventListener('mousedown', (ev) => {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        if (Date.now() - lastTouchAt < 500) return;
+                        run();
+                });
+        };
+
+        for (const spec of parseMenuConfig(settings.contextMenu || DEFAULT_CONTEXT_MENU)) {
+                if (spec.kind === 'sep') {
+                        pop.createDiv({ cls: 'vt-pop-sep' });
+                        continue;
+                }
+                if (spec.kind === 'group') {
+                        const acts = spec.ids.map(id => VT_MENU_ACTIONS[id]).filter(a => !!a);
+                        if (!acts.length) continue;
+                        const row = pop.createDiv({ cls: 'vt-pop-group' });
+                        acts.forEach((act, idx) => {
+                                if (idx > 0) row.createSpan({ cls: 'vt-menu-icon-sep' });
+                                const btn = row.createSpan({
+                                        cls: 'vt-menu-icon vt-pop-icon' + (act.checked?.(ctx) ? ' is-checked' : ''),
+                                        attr: { 'aria-label': t(act.zh, act.en) },
+                                });
+                                setIcon(btn, act.icon || 'circle');
+                                bindItemPress(btn, () => act.exec(ctx));
+                        });
+                        continue;
+                }
+                if (spec.id.startsWith('cmd:')) {
+                        const cmd = obsidianCommand(spec.id.slice(4));
+                        if (!cmd) continue;
+                        const row = pop.createDiv({ cls: 'vt-pop-item' });
+                        const ic = row.createSpan({ cls: 'vt-pop-item-icon' });
+                        setIcon(ic, spec.icon || 'lucide-terminal');
+                        row.createSpan({ cls: 'vt-pop-item-label', text: cmd.name });
+                        bindItemPress(row, () => cmd.run());
+                        continue;
+                }
+                const act = VT_MENU_ACTIONS[spec.id];
+                if (!act) continue;
+                const row = pop.createDiv({ cls: 'vt-pop-item' + (act.checked?.(ctx) ? ' is-checked' : '') });
+                const ic = row.createSpan({ cls: 'vt-pop-item-icon' });
+                setIcon(ic, spec.icon || act.icon);
+                row.createSpan({ cls: 'vt-pop-item-label', text: t(act.zh, act.en) });
+                bindItemPress(row, () => act.exec(ctx));
+        }
+
+        const place = () => {
+                const maxViewportH = Math.max(120, window.innerHeight - 24);
+                const compactPhone = isCompactPhoneScreen({
+                        isPhone: Platform.isPhone,
+                        isTablet: Platform.isTablet,
+                        viewportW: window.innerWidth,
+                        viewportH: window.innerHeight,
+                });
+                if (compactPhone) {
+                        // 手机端：只展示前两行（其余上下滑动查看）；按实际 DOM 行高计算，避免被裁半行
+                        const rows = Array.from(pop.querySelectorAll<HTMLElement>('.vt-pop-group, .vt-pop-item'));
+                        const popRect = pop.getBoundingClientRect();
+                        const cs = window.getComputedStyle(pop);
+                        const padBottom = parseFloat(cs.paddingBottom) || 4;
+                        const maxH = computeFirstRowsMaxHeight({
+                                rowBottoms: rows.map(row => row.getBoundingClientRect().bottom),
+                                containerTop: popRect.top,
+                                padBottom,
+                                maxViewportHeight: maxViewportH,
+                                count: 2,
+                        });
+                        pop.style.maxHeight = `${maxH}px`;
+                        pop.classList.add('vt-pop-scrollable');
+                } else {
+                        // 平板/iPad：不缩减行数，仅按视口可用高度封顶，杜绝末行被截断
+                        pop.style.maxHeight = `${maxViewportH}px`;
+                        pop.classList.remove('vt-pop-scrollable');
+                }
+                const pos = computePopoverMenuPos({
+                        anchorRect,
+                        menuW: pop.offsetWidth || 184,
+                        menuH: Math.min(pop.offsetHeight || 220, maxViewportH),
+                        viewportW: window.innerWidth,
+                        viewportH: window.innerHeight,
+                        preferBelow: true,
+                        margin: 8,
+                        gap: 12,
+                });
+                pop.style.left = `${pos.left}px`;
+                pop.style.top = `${pos.top}px`;
+        };
+        pop.setCssProps({ visibility: 'hidden' });
+        void pop.offsetWidth;
+        place();
+        pop.setCssProps({ visibility: 'visible' });
+
+        const onOutside = (ev: Event) => {
+                const target = ev.target as Node | null;
+                if (target && pop.contains(target)) return;
+                closeCompactCellMenu(false);
+                opts?.onDismiss?.();
+        };
+        const onKey = (ev: KeyboardEvent) => {
+                if (ev.key === 'Escape') {
+                        closeCompactCellMenu(false);
+                        opts?.onDismiss?.();
+                }
+        };
+        const onScrollOrResize = (ev: Event) => {
+                // 在紧凑菜单内部上下滑动查看更多菜单项时不得关闭菜单
+                if (ev.type === 'scroll' && ev.target instanceof Node && pop.contains(ev.target)) return;
+                closeCompactCellMenu(false);
+                opts?.onDismiss?.();
+        };
+        const attachTimer = window.setTimeout(() => {
+                document.addEventListener('pointerdown', onOutside, true);
+        }, 0);
+        document.addEventListener('keydown', onKey, true);
+        window.addEventListener('resize', onScrollOrResize);
+        document.addEventListener('scroll', onScrollOrResize, true);
+
+        activeCompactMenu = {
+                el: pop,
+                autoOpened: !!opts?.autoOpened,
+                rangeKey: opts?.rangeKey ?? null,
+                cleanup: () => {
+                        window.clearTimeout(attachTimer);
+                        document.removeEventListener('pointerdown', onOutside, true);
+                        document.removeEventListener('keydown', onKey, true);
+                        window.removeEventListener('resize', onScrollOrResize);
+                        document.removeEventListener('scroll', onScrollOrResize, true);
+                },
+        };
+}
+
 function showCellMenu(
-        e: MouseEvent,
+        e: MouseEvent | null,
         data: VtData,
         r: number,
         c: number,
@@ -4907,6 +5523,15 @@ function showCellMenu(
         td: HTMLElement | null,
         /** 取色弹窗入口（pickColor 单格降级） */
         onPickColor: ((initial: string, cb: (color: string | null) => void) => void) | null,
+        opts?: {
+                projectCell?: () => void;
+                applyInPlace?: (r: number, c: number, nextSrc: string, caret: number, sel?: { a: number; b: number }) => void;
+                useCompactPopover?: boolean;
+                anchorRect?: { left: number; top: number; right: number; bottom: number } | null;
+                autoOpened?: boolean;
+                rangeKey?: string | null;
+                onDismiss?: () => void;
+        },
 ) {
         const grid = data.rows;
         const apply = (fn: () => void, shift?: FocusShift) => {
@@ -4924,18 +5549,30 @@ function showCellMenu(
                 }
                 onCommit(shift);
         };
-        /** 片段级源码变换（文字选区目标；与浮窗 fmt 同构的 11-01 验证路径）：
-         *  变源码 → 原地重投 → 光标落片段尾后 → flush 捕获光标偏移 → 提交重渲染后还原。
-         *  右键格被菜单抢走焦点（离开编辑态）时跳过重投与光标，走纯提交（与其它菜单项一致，不抢焦点） */
-        const applyFragment = (fn: (src: string) => { next: string; caret: number } | null) => {
+        /** 片段级源码变换（文字选区目标）：
+         *  编辑态优先走原地重投 + queueInputCommit（不触发整表 replaceRange 重建，避免 Android 退出编辑态且丢格式） */
+        const applyFragment = (fn: (src: string) => { next: string; caret: number; sel?: { a: number; b: number } } | null) => {
                 const cd = grid[r]?.[c];
                 if (!cd || !textSel) return;
+                if (opts?.applyInPlace && td && td.isConnected && isWysiwyg(td)) {
+                        opts.projectCell?.();
+                        const res = fn(cd.t ?? '');
+                        if (!res || res.next === cd.t) return;
+                        cd.t = res.next;
+                        opts.applyInPlace(r, c, res.next, res.caret, res.sel);
+                        return;
+                }
                 const res = fn(cd.t ?? '');
                 if (!res || res.next === cd.t) return; // 无实际变化：不触发重渲染
                 cd.t = res.next;
+                if (opts?.applyInPlace && td && td.isConnected) {
+                        opts.applyInPlace(r, c, res.next, res.caret, res.sel);
+                        return;
+                }
                 if (td && isWysiwyg(td)) {
                         resyncCellFromSource(td, res.next);
-                        placeCaretAtSourceOffset(td, Math.min(res.caret, res.next.length));
+                        if (res.sel) setRangeAtSourceOffsets(td, res.sel.a, res.sel.b);
+                        else placeCaretAtSourceOffset(td, Math.min(res.caret, res.next.length));
                         flushCell(); // 幂等投影 + 捕获光标偏移（applyFocusRestore 消费）
                 }
                 onCommit();
@@ -4945,6 +5582,17 @@ function showCellMenu(
         const focusC = () => ((document.activeElement != null && document.activeElement.instanceOf(HTMLElement))
                 ? parseInt(document.activeElement.dataset.vtC ?? '-1', 10) : -1);
         const ctx: MenuCtx = { r, c, grid, data, apply, sel, setMode, focusR, focusC, textSel, td, onPickColor, applyFragment };
+        if (opts?.useCompactPopover || !e) {
+                const anchor = opts?.anchorRect ?? (e
+                        ? { left: e.clientX, top: e.clientY, right: e.clientX, bottom: e.clientY }
+                        : { left: 24, top: 80, right: 24, bottom: 80 });
+                showCompactCellMenu(settings, ctx, obsidianCommand, anchor, {
+                        autoOpened: opts?.autoOpened,
+                        rangeKey: opts?.rangeKey,
+                        onDismiss: opts?.onDismiss,
+                });
+                return;
+        }
         buildCellMenu(settings, ctx, obsidianCommand).showAtMouseEvent(e);
 }
 

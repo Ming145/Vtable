@@ -71,6 +71,15 @@ export class ModeSwitcher {
         }
 }
 
+/** 是否显示底部横向滚动条（纯函数，便于单测）：OL / HS / RC 在内容宽度溢出容器时均显示 */
+export function shouldShowHsBar(opts: {
+        mode: VtMode;
+        scrollWidth: number;
+        clientWidth: number;
+}): boolean {
+        return opts.scrollWidth > opts.clientWidth + 1;
+}
+
 export function applyModeStyles(
         wrap: HTMLElement,
         table: HTMLTableElement,
@@ -79,14 +88,19 @@ export function applyModeStyles(
 ) {
         table.removeClass('vt-mode-ol', 'vt-mode-hs', 'vt-mode-rc');
         table.addClass(`vt-mode-${data.mode.toLowerCase()}`);
+        const isOl = data.mode === 'OL';
         const isHs = data.mode === 'HS';
         const isRc = data.mode === 'RC';
+        wrap.toggleClass('vt-ol-scroll', isOl);
         wrap.toggleClass('vt-hs-scroll', isHs);
         wrap.toggleClass('vt-rc-scroll', isRc);
-        // RC 表格可窄于/等于容器：此时无溢出，不显示自定义滚动条（与界面同宽或更小 → 隐藏拖条）
+        // OL / HS / RC 表格在宽度超出容器时才显示自定义横向滚动条，未溢出时隐藏
         if (hsBar) {
-                if (isRc) hsBar.style.display = wrap.scrollWidth > wrap.clientWidth + 1 ? 'block' : 'none';
-                else hsBar.style.display = isHs ? 'block' : 'none';
+                hsBar.style.display = shouldShowHsBar({
+                        mode: data.mode,
+                        scrollWidth: wrap.scrollWidth,
+                        clientWidth: wrap.clientWidth,
+                }) ? 'block' : 'none';
         }
 
         if (data.mode !== 'RC') {
@@ -130,20 +144,20 @@ export function applyModeStyles(
         });
 }
 
-/** HS 模式：可拖拽的底部滚动条 */
+/** OL / HS / RC 模式：可拖拽的底部横向滚动条（内容宽度溢出容器时自动出现） */
 export function setupHsScrollBar(wrap: HTMLElement, barEl: HTMLElement) {
         const track = barEl.querySelector('.vt-hs-track') as HTMLElement;
         const thumb = barEl.querySelector('.vt-hs-thumb') as HTMLElement;
         if (!track || !thumb) return;
 
         const syncThumb = () => {
-                // 仅在 HS 或 RC 模式下显示自定义滚动条
-                if (!wrap.hasClass('vt-hs-scroll') && !wrap.hasClass('vt-rc-scroll')) {
+                // 在 OL / HS / RC 模式下宽度溢出时显示自定义滚动条
+                if (!wrap.hasClass('vt-ol-scroll') && !wrap.hasClass('vt-hs-scroll') && !wrap.hasClass('vt-rc-scroll')) {
                         barEl.style.display = `none`;
                         return;
                 }
                 const maxScroll = wrap.scrollWidth - wrap.clientWidth;
-                if (maxScroll <= 0) {
+                if (maxScroll <= 1) {
                         barEl.style.display = `none`;
                         return;
                 }
@@ -151,7 +165,7 @@ export function setupHsScrollBar(wrap: HTMLElement, barEl: HTMLElement) {
                 const ratio = wrap.clientWidth / wrap.scrollWidth;
                 const thumbW = Math.max(24, track.clientWidth * ratio);
                 thumb.style.width = `${thumbW}px`;
-                const maxThumbLeft = track.clientWidth - thumbW;
+                const maxThumbLeft = Math.max(0, track.clientWidth - thumbW);
                 thumb.style.left = `${maxScroll > 0 ? (wrap.scrollLeft / maxScroll) * maxThumbLeft : 0}px`;
         };
 
@@ -179,6 +193,7 @@ export function setupHsScrollBar(wrap: HTMLElement, barEl: HTMLElement) {
                 const trackW = track.clientWidth;
                 const thumbW = thumb.offsetWidth;
                 const maxThumbLeft = trackW - thumbW;
+                if (maxThumbLeft <= 0) return;
                 const newLeft = Math.max(0, Math.min(maxThumbLeft, startLeft + (e.clientX - startX)));
                 const maxScroll = wrap.scrollWidth - wrap.clientWidth;
                 wrap.scrollLeft = maxScroll > 0 ? (newLeft / maxThumbLeft) * maxScroll : 0;

@@ -32,7 +32,7 @@ Anything you type in a cell renders on blur, exactly like Obsidian preview:
 ### Selection and batch operations
 
 - `Ctrl/Cmd+Shift` + click to start a selection, drag for a rubber-band range
-- Double-click a cell to select it; on mobile, double-tap accumulates a selection
+- Double-click the blank area of a cell to select it (double-clicking on text keeps the text selection instead of selecting the cell); on mobile, double-tap accumulates a selection
 - Batch apply bold, italic, font size, alignment (left/center/right), background color, or clear content
 - Click a row/column drag handle without sliding to select the whole row/column; `Shift`+click adds it to the selection
 - `Ctrl/Cmd+Delete` deletes the rows/columns of a full-row or full-column selection
@@ -89,6 +89,7 @@ Switch anytime from the mode buttons above the table; the choice is stored per t
 - **OL** (default) — cells wrap freely, auto height
 - **HS** — cells stretch horizontally without wrapping, with a draggable custom scrollbar
 - **RC** — fixed column widths and row heights with dedicated drag handles; rows auto-grow when content overflows
+- In all three modes, a draggable horizontal scrollbar appears under the table when content is wider than the page
 
 ### Excel-style formulas
 
@@ -162,15 +163,17 @@ All commands can be bound to custom hotkeys in Obsidian settings. Beyond the tab
 
 ### Floating toolbar
 
-A two-row toolbar appears next to the focused cell: bold, italic, font size, text color, merge/split, add/delete rows and columns, and one-click export. It can be enabled separately for desktop and mobile.
+A two-row toolbar appears next to the focused cell: bold, italic, font size, text color, merge/split, add/delete rows and columns, and one-click export. It can be enabled separately for desktop and mobile (off by default), each with a choice of style.
 
 - **Font-size slider**: the **A** button opens a font-size slider. It behaves as a continuous control — while you drag, every step updates the data and re-renders the cell live, and changes are committed on a throttle (even if you keep sliding without releasing). Releasing the thumb commits the final value. The slider does **not** vanish on a single click or release; it stays until you click anywhere outside the slider zone, so you can fine-tune freely. If a commit re-renders the table mid-drag, the in-progress slider session is re-bound automatically and focus is not yanked back to the cell.
 - **Text color**: the **C** button opens a color picker for selected text or the whole cell; combined with font size it can target just the selected fragment.
-- **Bottom toolbar**: settings can swap the floating toolbar for an Obsidian-style bottom bar (scroll horizontally for more actions), independently on desktop and mobile.
+- **Toolbar style**: enable the toolbar on desktop and on mobile separately, each with a choice of **floating** or **bottom** toolbar (Obsidian-style, scroll horizontally for more actions).
 
 ### Right-click menu
 
 Quick access to insert/delete rows and columns, merge and split cells, copy / paste / cut / delete, and mode switching.
+
+On phones and tablets the menu is a compact popover anchored near the tap; the menu opened after selecting text is placed below the selection. On phones it starts with two rows visible — scroll for more.
 
 #### Customizing the context menu
 
@@ -189,7 +192,7 @@ The context menu is fully customizable in **Settings → vtable → 右键菜单
 - **Sort moves whole rows**: when on, moving a cell in a sort drags its entire row (row-level moves); off by default, only the selected cells of the column move
 - **Hide toolbar when right sidebar is open**: when on, the floating toolbar is hidden while the right sidebar is open
 - **No wrapper for color & font size**: when on, color and font-size tags never show their source wrappers and can't be edited manually; off reverts to the original tag-editing behavior
-- **Bottom toolbar**: replace the floating toolbar with an Obsidian-style bottom bar (scroll horizontally for more actions)
+- **Desktop toolbar / Mobile toolbar**: an on/off switch each, plus a style choice (floating / bottom toolbar); the style option is disabled while the toolbar is off
 - **Size sliders** (RC / new tables): RC minimum column width, RC minimum row height, default new-table column width, and default new-table row height — pixel sliders that apply to all open tables immediately
 - **Table style** (collapsible section): table corner radius; header row background color (theme accent or custom); line-style presets (three-line / no grid / horizontal-only) with a global enable toggle; zebra stripes (theme or custom color, with the color picker shown when custom is selected) — plus per-table commands for header background and zebra stripes
 - **Experience customization** (collapsible section): one-click chart templates (a Chinese and an English set) + the interactive toggles above

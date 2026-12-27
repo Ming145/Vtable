@@ -27,6 +27,7 @@
 import { normalizeCellNewlines, tagColor } from './builder';
 import { parseMarkdownTable } from './paste-grid';
 import { parseTrustedHtml } from './html';
+import { Platform } from 'obsidian';
 import { compatExecCommand, compatKeyCode } from './compat';
 
 export interface WysiwygCtx {
@@ -2895,8 +2896,11 @@ function handleCopyCut(td: HTMLElement, st: TdState, e: ClipboardEvent, type: 'c
         if (!rng) return;
         if (type === 'copy') {
                 // 另附「源码原文」类型：图片、内部链接、待办等渲染后会变形的内容，
-                // 粘贴到别的格时按它原样还原（见 paste 处理）；其余文本与带格式网页文本由浏览器原生写入
-                try { e.clipboardData?.setData(VTABLE_SRC_MIME, projectSource(td).slice(rng.a, rng.b)); } catch { /* 宿主不支持自定义类型：忽略 */ }
+                // 粘贴到别的格时按它原样还原（见 paste 处理）；其余文本与带格式网页文本由浏览器原生写入。
+                // Android WebView 下自定义 MIME 容易被序列化为临时文件流（Obsidian 粘成 [[temp*.plain]]），跳过之
+                if (!Platform.isAndroidApp) {
+                        try { e.clipboardData?.setData(VTABLE_SRC_MIME, projectSource(td).slice(rng.a, rng.b)); } catch { /* 宿主不支持自定义类型：忽略 */ }
+                }
                 return;
         }
         // 剪切：删除仍由本插件在源码层完成（浏览器原生剪切会直接删渲染内容，绕开源码造成标签错位）；

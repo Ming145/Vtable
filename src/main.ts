@@ -1,4 +1,4 @@
-import { Plugin, Editor, EditorPosition, Menu, MarkdownPostProcessorContext, MarkdownView, Modal, Notice, PluginSettingTab, Setting, setIcon, normalizePath, moment } from 'obsidian';
+import { Plugin, Editor, EditorPosition, Menu, MarkdownPostProcessorContext, MarkdownView, Modal, Notice, Platform, PluginSettingTab, Setting, setIcon, normalizePath, moment } from 'obsidian';
 import type { SettingDefinitionItem } from 'obsidian';
 import type { App } from 'obsidian';
 import type { EditorView } from '@codemirror/view';
@@ -21,9 +21,24 @@ import { activeWysiwygTd, execCellCommand } from './wysiwyg';
 
 const LANG = 'vtable';
 
+export type ToolbarStyle = 'floating' | 'bottom';
+
+export function resolveEffectiveToolbarMode(opts: {
+        isDesktop: boolean;
+        enableDesktopToolbar: boolean;
+        desktopToolbarStyle: ToolbarStyle;
+        enableMobileToolbar: boolean;
+        mobileToolbarStyle: ToolbarStyle;
+}): 'off' | ToolbarStyle {
+        if (opts.isDesktop) return opts.enableDesktopToolbar ? opts.desktopToolbarStyle : 'off';
+        return opts.enableMobileToolbar ? opts.mobileToolbarStyle : 'off';
+}
+
 export interface VtSettings {
         enableDesktopToolbar: boolean;
+        desktopToolbarStyle: ToolbarStyle;
         enableMobileToolbar: boolean;
+        mobileToolbarStyle: ToolbarStyle;
         enableModeSwitcher: boolean;
         /** 任务5：表格外框圆角（px，0 = 直角） */
         tableRadius: number;
@@ -76,15 +91,17 @@ export interface VtSettings {
         hideToolbarWhenRightMenuOpen: boolean;
         /** 移动端自动填充柄独立开关（enableFillHandle 关闭时此项无效） */
         enableMobileFillHandle: boolean;
-        /** 用底部工具栏替代浮动工具栏（风格贴近官方底栏，可横向滑动） */
-        useBottomBar: boolean;
+        /** 已废弃（仅用于旧配置迁移）：合并到 desktopToolbarStyle / mobileToolbarStyle */
+        useBottomBar?: boolean;
         /** 颜色与字号 HTML 标签永不显示包裹、禁止手动编辑包裹（默认开启） */
         noColorFontWrapper: boolean;
 }
 
 const DEFAULT_SETTINGS: VtSettings = {
-        enableDesktopToolbar: true,
-        enableMobileToolbar: true,
+        enableDesktopToolbar: false,
+        desktopToolbarStyle: 'floating',
+        enableMobileToolbar: false,
+        mobileToolbarStyle: 'floating',
         enableModeSwitcher: true,
         tableRadius: 0,
         headerStyle: 'none',
@@ -110,7 +127,6 @@ const DEFAULT_SETTINGS: VtSettings = {
         enablePlusDragExpand: true,
         hideToolbarWhenRightMenuOpen: false,
         enableMobileFillHandle: true,
-        useBottomBar: false,
         noColorFontWrapper: true,
 };
 
@@ -257,6 +273,12 @@ export default class VtPlugin extends Plugin {
                 // 晚于注册再切语言只会改到设置面板文本，命令名仍是注册时的旧语言
                 const savedSettings = (await this.loadData()) as Partial<VtSettings>;
                 this.settings = Object.assign({}, DEFAULT_SETTINGS, savedSettings);
+                // 兼容旧配置：仅当新字段未写入时继承旧 useBottomBar 的样式选择
+                if (savedSettings?.useBottomBar !== undefined) {
+                        const legacyStyle: ToolbarStyle = savedSettings.useBottomBar ? 'bottom' : 'floating';
+                        if (savedSettings.desktopToolbarStyle === undefined) this.settings.desktopToolbarStyle = legacyStyle;
+                        if (savedSettings.mobileToolbarStyle === undefined) this.settings.mobileToolbarStyle = legacyStyle;
+                }
                 // 语言首次默认（2026-11-20）：用户从未主动设置过 uiLang（data 里无此键）→
                 // 每次启动跟随 Obsidian 系统语言；跟随值不落盘——系统语言将来变化仍跟随，
                 // 直到用户在设置里主动选择（写入 data）后固定
@@ -311,7 +333,15 @@ export default class VtPlugin extends Plugin {
                 });
 
                 this.toolbar = new Toolbar();
-                this.toolbar.rebuild({ bottomBar: this.settings.useBottomBar, noWrapper: this.settings.noColorFontWrapper });
+                const initMode = resolveEffectiveToolbarMode({
+                        isDesktop: Platform.isDesktop,
+                        enableDesktopToolbar: this.settings.enableDesktopToolbar,
+                        desktopToolbarStyle: this.settings.desktopToolbarStyle,
+                        enableMobileToolbar: this.settings.enableMobileToolbar,
+                        mobileToolbarStyle: this.settings.mobileToolbarStyle,
+                });
+                this.toolbar.rebuild({ bottomBar: initMode === 'bottom', noWrapper: this.settings.noColorFontWrapper });
+                if (initMode === 'off') this.toolbar.hide();
                 this.toolbar.setDefaultSizes(
                         Math.max(8, Math.round(this.settings.defaultColWidth || 120)),
                         Math.max(12, Math.round(this.settings.defaultRowHeight || 28)),
@@ -364,6 +394,16 @@ export default class VtPlugin extends Plugin {
                 });
 
                 this.registerMarkdownCodeBlockProcessor(LANG, (source, el, ctx) => {
+                        // 连续打字挂起定时 replaceRange 后，切阅读模式前可能从未调用过 writeBack；
+                        // 提前缓存行号范围，确保容器脱离 CM6 DOM 后 layout-change 仍能定位写回。
+                        const cacheSectionInfo = () => {
+                                const info = ctx.getSectionInfo(el);
+                                if (info) this.sectionInfoCache.set(el, { lineStart: info.lineStart, lineEnd: info.lineEnd });
+                        };
+                        cacheSectionInfo();
+                        window.requestAnimationFrame(() => {
+                                if (el.isConnected) cacheSectionInfo();
+                        });
                         renderBlock(
                                 source,
                                 el,
@@ -727,6 +767,23 @@ export default class VtPlugin extends Plugin {
                         // 实时预览：表格渲染完成后自动聚焦 A1 单元格（带目标源文本，多表文档不被偷走）
                         requestInitialFocus(0, 0, source);
                 }
+        }
+
+        /** 同步当前端生效的工具栏样式（浮窗 / 底部工具栏 / 关闭） */
+        syncToolbarStyle() {
+                if (!this.toolbar) return;
+                const mode = resolveEffectiveToolbarMode({
+                        isDesktop: Platform.isDesktop,
+                        enableDesktopToolbar: this.settings.enableDesktopToolbar,
+                        desktopToolbarStyle: this.settings.desktopToolbarStyle,
+                        enableMobileToolbar: this.settings.enableMobileToolbar,
+                        mobileToolbarStyle: this.settings.mobileToolbarStyle,
+                });
+                if (mode === 'off') {
+                        this.toolbar.hide();
+                        return;
+                }
+                this.toolbar.setBottomBar(mode === 'bottom');
         }
 
         /** 任务6：右侧菜单（右边栏）打开时隐藏浮窗/底浮条，关闭后恢复 */
@@ -1378,7 +1435,6 @@ class VtSettingTab extends PluginSettingTab {
                                                 (this.plugin.settings as unknown as Record<string, boolean>)[key] = value;
                                                 await this.plugin.saveSettings();
                                                 if (key === 'hideToolbarWhenRightMenuOpen') this.plugin.syncRightSidebarToolbar();
-                                                if (key === 'useBottomBar') this.plugin.toolbar.setBottomBar(value);
                                                 if (key === 'noColorFontWrapper') {
                                                         this.plugin.toolbar.setNoWrapper(value);
                                                         refreshAllTableAppearance();
@@ -1386,12 +1442,49 @@ class VtSettingTab extends PluginSettingTab {
                                         }));
                 };
 
-                addToggle('电脑端浮窗工具栏', 'Desktop floating toolbar',
-                        '在电脑端编辑单元格时显示悬浮格式化工具栏', 'Show the floating formatting toolbar while editing cells on desktop',
-                        'enableDesktopToolbar');
-                addToggle('移动端浮窗工具栏', 'Mobile / tablet floating toolbar',
-                        '在手机/平板设备上编辑单元格时显示悬浮格式化工具栏', 'Show the floating toolbar while editing cells on phones and tablets',
-                        'enableMobileToolbar');
+                const addToolbarRow = (
+                        name: string, nameEn: string,
+                        desc: string, descEn: string,
+                        enableKey: 'enableDesktopToolbar' | 'enableMobileToolbar',
+                        styleKey: 'desktopToolbarStyle' | 'mobileToolbarStyle',
+                ) => {
+                        let ddEl: HTMLSelectElement | null = null;
+                        const updateDdState = (enabled: boolean) => {
+                                if (!ddEl) return;
+                                ddEl.disabled = !enabled;
+                                ddEl.classList.toggle('vt-select-disabled', !enabled);
+                        };
+                        new Setting(section)
+                                .setName(t(name, nameEn))
+                                .setDesc(t(desc, descEn))
+                                .addDropdown(dd => {
+                                        ddEl = dd.selectEl;
+                                        dd.addOption('floating', t('浮窗工具栏', 'Floating toolbar'))
+                                                .addOption('bottom', t('底部工具栏', 'Bottom toolbar'))
+                                                .setValue(this.plugin.settings[styleKey] ?? 'floating')
+                                                .onChange(async (val) => {
+                                                        this.plugin.settings[styleKey] = val === 'bottom' ? 'bottom' : 'floating';
+                                                        await this.plugin.saveSettings();
+                                                        this.plugin.syncToolbarStyle();
+                                                });
+                                        updateDdState(!!this.plugin.settings[enableKey]);
+                                })
+                                .addToggle(tg => tg
+                                        .setValue(!!this.plugin.settings[enableKey])
+                                        .onChange(async (value) => {
+                                                this.plugin.settings[enableKey] = value;
+                                                updateDdState(value);
+                                                await this.plugin.saveSettings();
+                                                this.plugin.syncToolbarStyle();
+                                        }));
+                };
+
+                addToolbarRow('电脑端工具栏', 'Desktop toolbar',
+                        '在电脑端编辑单元格时显示工具栏；关闭后不显示且样式下拉不可选。', 'Show toolbar while editing cells on desktop; when off, style selection is disabled.',
+                        'enableDesktopToolbar', 'desktopToolbarStyle');
+                addToolbarRow('移动端工具栏', 'Mobile / tablet toolbar',
+                        '在手机/平板设备上编辑单元格时显示工具栏；关闭后不显示且样式下拉不可选。', 'Show toolbar while editing cells on phones and tablets; when off, style selection is disabled.',
+                        'enableMobileToolbar', 'mobileToolbarStyle');
                 addToggle('模式切换按钮', 'Mode switcher',
                         '编辑表格时显示 OL / HS / RC 三种模式的切换按钮', 'Show the OL / HS / RC mode switcher while editing',
                         'enableModeSwitcher');
@@ -1422,9 +1515,6 @@ class VtSettingTab extends PluginSettingTab {
                 addToggle('移动端自动填充柄', 'Mobile fill handle',
                         '移动端单独开关：关闭后手机上不显示自动填充柄（桌面端不受影响）。', 'Mobile-only switch: turn off to hide the auto fill handle on phones (desktop unaffected).',
                         'enableMobileFillHandle');
-                addToggle('底部工具栏', 'Bottom toolbar',
-                        '用贴近官方风格的底部工具栏替代浮动工具栏，可左右滑动查看更多功能。', 'Replace the floating toolbar with an Obsidian-style bottom toolbar that slides horizontally for more actions.',
-                        'useBottomBar');
                 addToggle('颜色/字号无包裹', 'No wrapper for color & font size',
                         '开启后颜色与字号标签永不显示包裹、无法手动编辑包裹；关闭则沿用原来的标签编辑逻辑。', 'When on, color and font-size tags never show wrappers and cannot be edited manually; when off, the original logic applies.',
                         'noColorFontWrapper');

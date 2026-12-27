@@ -53,11 +53,15 @@ export class Toolbar {
          *  （松手 / 弹出条关闭）。没有这两个通道时滑条只预览不落盘 */
         private queueInput: (() => void) | null = null;
         private flushInput: (() => void) | null = null;
+        /** 仅把当前编辑格 DOM 投影进内存 grid（不触发 flushCell 的 replaceRange 整表重建） */
+        private projectCell: (() => void) | null = null;
+        /** 最近一次由 touchstart 触发按钮动作的时间戳（防止随后合成的 mousedown 二次切换格式） */
+        private lastTouchActAt = 0;
         /** 弹出条因点击工具条自身（别的按钮 / 触发按钮）而关闭后，把焦点交还它引用的格子 */
         private refocusCell: ((r: number, c: number, sel: { a: number; b: number } | null) => void) | null = null;
         /** 触发按钮刚把弹出条点关：紧随其后的 mousedown 不得再把它点开（pointerdown 先于 mousedown 收条） */
         private reopenGuard: { kind: 'size' | 'color'; until: number } | null = null;
-        /** 所有工具条按钮 mousedown 统一调用：焦点还没离开 td 时保存文字选区 */
+        /** 所有工具条按钮按下时统一调用：焦点还没离开 td 时保存文字选区 */
         private captureTextSel() {
                 this.savedTextSel = null;
                 if (this.cell && isWysiwyg(this.cell)) {
@@ -70,7 +74,33 @@ export class Toolbar {
                         }
                 }
                 document.body.dataset.vtBarClick = '1';
-                window.setTimeout(() => { delete document.body.dataset.vtBarClick; }, 200);
+                window.setTimeout(() => { delete document.body.dataset.vtBarClick; }, 250);
+        }
+        /** 绑定工具条按钮：移动端在 touchstart 就 preventDefault 并同步执行，避免 Android WebView
+         *  在合成 mousedown 之前先 blur 单元格/清选区；桌面端仍走 mousedown。 */
+        private bindBarBtn(btn: HTMLElement, onPress: () => void, captureSel = true) {
+                const run = () => {
+                        if (captureSel) this.captureTextSel();
+                        else {
+                                document.body.dataset.vtBarClick = '1';
+                                window.setTimeout(() => { delete document.body.dataset.vtBarClick; }, 250);
+                        }
+                        onPress();
+                };
+                btn.addEventListener('touchstart', (e) => {
+                        e.preventDefault();
+                        this.lastTouchActAt = Date.now();
+                        run();
+                }, { passive: false });
+                btn.addEventListener('mousedown', (e) => {
+                        e.preventDefault();
+                        if (Date.now() - this.lastTouchActAt < 500) return;
+                        run();
+                });
+        }
+        /** 是否可走原地更新通道（只重投本格 DOM + 标记 pendingDirty 延迟落盘，不触发整表重建） */
+        private canEditInPlace(): boolean {
+                return !!(this.queueInput && this.cell && this.cell.isConnected && isWysiwyg(this.cell));
         }
         /** 浮窗当前引用的格（render.ts 判定"焦点在本表浮窗的弹出条上"时用） */
         get cellEl(): HTMLElement | null {
@@ -182,41 +212,23 @@ export class Toolbar {
                 for (const [label, hint, tag] of fmtDefs) {
                         const btn = row1.createEl('button', { cls: 'vt-bar-btn', text: label });
                         btn.title = hint;
-                        btn.addEventListener('mousedown', (e) => {
-                                e.preventDefault();
-                                this.captureTextSel();
-                                this.wrap(tag);
-                                window.setTimeout(() => { delete document.body.dataset.vtBarClick; }, 200);
-                        });
+                        this.bindBarBtn(btn, () => this.wrap(tag));
                 }
                 // 任务10：A- → C（颜色）、A+ → A（字号），均带半透明圆角弹出条
                 const cBtn = row1.createEl('button', { cls: 'vt-bar-btn vt-bar-color-btn', text: 'C' });
                 cBtn.dataset.vtTrigger = 'color'; // 触发按钮身份（弹出条"外点即收"的收尾用；底浮条的同款按钮靠它识别）
                 cBtn.title = t('文字颜色', 'Text color');
-                        cBtn.addEventListener('mousedown', (e) => {
-                                e.preventDefault();
-                                this.captureTextSel();
-                                this.toggleColorStrip(cBtn);
-                                window.setTimeout(() => { delete document.body.dataset.vtBarClick; }, 200);
-                        });
+                this.bindBarBtn(cBtn, () => this.toggleColorStrip(cBtn));
                 const aBtn = row1.createEl('button', { cls: 'vt-bar-btn vt-bar-size-btn', text: 'A' });
                 aBtn.dataset.vtTrigger = 'size';
                 aBtn.title = t('文字大小', 'Text size');
-                        aBtn.addEventListener('mousedown', (e) => {
-                                e.preventDefault();
-                                this.captureTextSel();
-                                this.toggleSizeStrip(aBtn);
-                                window.setTimeout(() => { delete document.body.dataset.vtBarClick; }, 200);
-                        });
+                this.bindBarBtn(aBtn, () => this.toggleSizeStrip(aBtn));
                 row1.createSpan({ cls: 'vt-bar-sep' });
 
                 // 拆分按钮
                 const splitBtn = row1.createEl('button', { cls: 'vt-bar-btn', text: t('拆', 'SP') });
                 splitBtn.title = t('拆分单元格', 'Split cell');
-                splitBtn.addEventListener('mousedown', (e) => {
-                        e.preventDefault();
-                        this.structOp('split', splitCell);
-                });
+                this.bindBarBtn(splitBtn, () => this.structOp('split', splitCell), false);
 
                 // 有选区时「合↓/合→」都按 6b 整块合并（不分方向）
                 const mergeDefs: Array<[string, string, (g: VtData['rows'], r: number, c: number) => void]> = [
@@ -226,10 +238,7 @@ export class Toolbar {
                 for (const [label, hint, fn] of mergeDefs) {
                         const btn = row1.createEl('button', { cls: 'vt-bar-btn', text: label });
                         btn.title = hint;
-                        btn.addEventListener('mousedown', (e) => {
-                                e.preventDefault();
-                                this.structOp('merge', fn);
-                        });
+                        this.bindBarBtn(btn, () => this.structOp('merge', fn), false);
                 }
 
                 // 第二行：＋行 ＋列 －行 －列 MD H5
@@ -243,34 +252,25 @@ export class Toolbar {
                 for (const [label, kind, hint, fn] of opDefs) {
                         const btn = row2.createEl('button', { cls: 'vt-bar-btn', text: label });
                         btn.title = hint;
-                        btn.addEventListener('mousedown', (e) => {
-                                e.preventDefault();
-                                this.structOp(kind, fn);
-                        });
+                        this.bindBarBtn(btn, () => this.structOp(kind, fn), false);
                 }
                 row2.createSpan({ cls: 'vt-bar-sep' });
 
                 const mdBtn = row2.createEl('button', { cls: 'vt-bar-btn', text: 'MD' });
                 mdBtn.title = t('转换为 markdown 表格', 'Convert to Markdown table');
-                mdBtn.addEventListener('mousedown', (e) => {
-                        e.preventDefault();
+                this.bindBarBtn(mdBtn, () => {
                         const convert = this.onConvertToMd;
-                        document.body.dataset.vtBarClick = '1';
                         this.hide();
                         if (convert) convert();
-                        window.setTimeout(() => { delete document.body.dataset.vtBarClick; }, 200);
-                });
+                }, false);
 
                 const htmlBtn = row2.createEl('button', { cls: 'vt-bar-btn', text: 'H5' });
                 htmlBtn.title = t('转换为 HTML 表格', 'Convert to HTML table');
-                htmlBtn.addEventListener('mousedown', (e) => {
-                        e.preventDefault();
+                this.bindBarBtn(htmlBtn, () => {
                         const convert = this.onConvertToHtml;
-                        document.body.dataset.vtBarClick = '1';
                         this.hide();
                         if (convert) convert();
-                        window.setTimeout(() => { delete document.body.dataset.vtBarClick; }, 200);
-                });
+                }, false);
         }
 
         /* ===== 任务10：C（颜色）/ A（字号）弹出条 ===== */
@@ -318,6 +318,11 @@ export class Toolbar {
                         const sw = strip.createDiv({ cls: 'vt-c-swatch' });
                         sw.style.background = color;
                         sw.title = color;
+                        sw.addEventListener('touchstart', (e) => {
+                                e.preventDefault();
+                                this.applyTextColor(color);
+                                this.closePopups();
+                        }, { passive: false });
                         sw.addEventListener('mousedown', (e) => {
                                 e.preventDefault();
                                 this.applyTextColor(color);
@@ -329,6 +334,12 @@ export class Toolbar {
                 input.placeholder = '#Rrggbb';
                 const dot = strip.createDiv({ cls: 'vt-c-dot' });
                 dot.title = t('应用颜色', 'Apply color');
+                dot.addEventListener('touchstart', (e) => {
+                        e.preventDefault();
+                        const v = input.value.trim();
+                        if (v && CSS.supports('color', v)) this.applyTextColor(v);
+                        this.closePopups();
+                }, { passive: false });
                 dot.addEventListener('mousedown', (e) => {
                         e.preventDefault();
                         const v = input.value.trim();
@@ -401,6 +412,11 @@ export class Toolbar {
 
         /** 应用文字颜色：仅覆盖原有 <span style="color:..."> 包裹，不动其它样式块 */
         private applyTextColor(color: string) {
+                if (this.canEditInPlace()) {
+                        this.projectCell?.();
+                        if (this.applyInline('color', color, 'preview')) this.queueInput?.();
+                        return;
+                }
                 this.applyInline('color', color);
         }
 
@@ -527,15 +543,10 @@ export class Toolbar {
                 ];
                 for (const act of acts) {
                         const btn = this.el.createEl('button', { cls: 'vt-bar-btn vt-bottom-btn', text: act.icon ? '' : act.label });
-                    btn.title = act.hint;
-                    if (act.trigger) btn.dataset.vtTrigger = act.trigger;
-                    if (act.icon) setIcon(btn, act.icon);
-                        btn.addEventListener('mousedown', (e) => {
-                                e.preventDefault();
-                                this.captureTextSel();
-                                act.run();
-                                window.setTimeout(() => { delete document.body.dataset.vtBarClick; }, 200);
-                        });
+                        btn.title = act.hint;
+                        if (act.trigger) btn.dataset.vtTrigger = act.trigger;
+                        if (act.icon) setIcon(btn, act.icon);
+                        this.bindBarBtn(btn, () => act.run());
                 }
         }
 
@@ -607,8 +618,10 @@ export class Toolbar {
                 // （text 段投影只认文本、render 段投影走 dataset.src 快照），必须在源码域
                 // 拼接后经 syncCell 重投 + commit 持久化——与整格 structOp 同构
                 const td = this.cell;
-                if (td && isWysiwyg(td) && this.data && this.onCommit) {
-                        this.flushCell?.(); // 先收未投影输入（只投影不重建 DOM，选区不破坏）
+                if (td && isWysiwyg(td) && this.data) {
+                        const inPlace = this.canEditInPlace();
+                        if (inPlace) this.projectCell?.();
+                        else this.flushCell?.(); // 非原地路径先收未投影输入
                         const sr = this.currentTextSel();
                         const cd = this.data.rows[this.cellR]?.[this.cellC];
                         if (sr && cd && sr.b > sr.a && sr.a >= 0 && sr.b <= cd.t.length) {
@@ -616,15 +629,31 @@ export class Toolbar {
                                 const wrapped = toggleWrapTag(frag, tag);
                                 if (wrapped !== frag) {
                                         cd.t = cd.t.slice(0, sr.a) + wrapped + cd.t.slice(sr.b);
-                                        this.syncCell?.(this.cellR, this.cellC); // 重投（DOM 已是包裹后源码）
-                                        // 光标落"操作选区紧贴后方"（2026-11-01 TA）：折叠光标放到
-                                        // 片段末偏移（DOM 已含包裹标签，偏移合法）→ 再次 flush 让
-                                        // lastCaretOffset 捕获它——commit 后 applyFocusRestore 走
-                                        // sameCell 分支把 textOffset 带进重渲染的 focusCell
-                                        placeCaretAtSourceOffset(td, sr.a + wrapped.length);
-                                        this.flushCell?.(); // 幂等投影 + 捕获光标偏移
-                                        const commit = this.onCommit;
-                                        commit(serialize(this.data));
+                                        const keep = { a: sr.a, b: sr.a + wrapped.length };
+                                        this.syncCell?.(this.cellR, this.cellC, keep);
+                                        this.savedTextSel = keep;
+                                        setRangeAtSourceOffsets(td, keep.a, keep.b);
+                                        if (inPlace) {
+                                                // 原地更新 + 标记脏值延迟落盘：避免触发整表 replaceRange 重建导致 Android 退出编辑态
+                                                this.queueInput?.();
+                                        } else {
+                                                this.flushCell?.();
+                                                this.onCommit?.(serialize(this.data));
+                                        }
+                                }
+                                return;
+                        }
+                        if (inPlace && cd) {
+                                const src = cd.t;
+                                const caretOff = caretSourceOffset(td);
+                                const next = toggleWrapTag(src, tag);
+                                if (next !== src) {
+                                        cd.t = next;
+                                        this.syncCell?.(this.cellR, this.cellC);
+                                        if (caretOff != null) {
+                                                placeCaretAtSourceOffset(td, sourceOffsetAtText(next, textIndexAt(src, caretOff)));
+                                        }
+                                        this.queueInput?.();
                                 }
                                 return;
                         }
@@ -640,8 +669,12 @@ export class Toolbar {
          *  取消时跨界包裹在选区边界处分段：`<b>bold</b>` 选 ol → `<b>b</b>ol<b>d</b>`。
          *  处理后文字选区原样保留，再点一次同一个键就是反向切换。 */
         private toggleTag(tag: 'b' | 'i') {
-                if (!this.data || !this.onCommit) return;
-                this.flushCell?.();
+                if (!this.data) return;
+                const inPlace = this.canEditInPlace();
+                // 关键修复：editing 态下调用 flushCell() 会在 pendingDirty 为真时直接触发整表重建，
+                // 导致 Android 点 B/I 时立刻跳出编辑态且丢失格式；改走 projectCell + 原地重投 + queueInput。
+                if (inPlace) this.projectCell?.();
+                else this.flushCell?.();
                 const td = this.cell;
                 const cd = this.data.rows[this.cellR]?.[this.cellC];
                 if (!cd) return;
@@ -653,8 +686,12 @@ export class Toolbar {
                 if (!res || res.out === cd.t) return;
                 const caretOff = (!sel && td && isWysiwyg(td)) ? caretSourceOffset(td) : null;
                 this.settleRestyle(res, sel, caretOff, cd.t);
+                if (inPlace) {
+                        this.queueInput?.();
+                        return;
+                }
                 this.flushCell?.(); // 幂等投影 + 登记选区 / 光标偏移
-                this.onCommit(serialize(this.data));
+                this.onCommit?.(serialize(this.data));
         }
 
         private selActive(): boolean {
@@ -677,10 +714,11 @@ export class Toolbar {
                 queueInput: (() => void) | null = null,
                 flushInput: (() => void) | null = null,
                 refocusCell: ((r: number, c: number, sel: { a: number; b: number } | null) => void) | null = null,
+                projectCell: (() => void) | null = null,
         ) {
                 // 弹出条只属于打开它的那一格：引用格换了（切格 / 选框换锚点格）就收掉，不让它套到别的格上
                 if (this.cell !== cell) this.closePopups();
-                this.attach(cell, data, r, c, onCommit, flushCell, onConvertToMd, onConvertToHtml, selOps, syncCell, queueInput, flushInput, refocusCell);
+                this.attach(cell, data, r, c, onCommit, flushCell, onConvertToMd, onConvertToHtml, selOps, syncCell, queueInput, flushInput, refocusCell, projectCell);
                 // 问题7：换格/重新聚焦时清掉上次工具条点击保存的选区，避免误套到新格
                 this.savedTextSel = null;
                 this.present();
@@ -703,13 +741,14 @@ export class Toolbar {
                 queueInput: (() => void) | null = null,
                 flushInput: (() => void) | null = null,
                 refocusCell: ((r: number, c: number, sel: { a: number; b: number } | null) => void) | null = null,
+                projectCell: (() => void) | null = null,
         ) {
                 const keep = this.popupOpen && this.cellR === r && this.cellC === c;
                 if (!keep) {
-                        this.show(cell, data, r, c, onCommit, flushCell, onConvertToMd, onConvertToHtml, selOps, syncCell, queueInput, flushInput, refocusCell);
+                        this.show(cell, data, r, c, onCommit, flushCell, onConvertToMd, onConvertToHtml, selOps, syncCell, queueInput, flushInput, refocusCell, projectCell);
                         return;
                 }
-                this.attach(cell, data, r, c, onCommit, flushCell, onConvertToMd, onConvertToHtml, selOps, syncCell, queueInput, flushInput, refocusCell);
+                this.attach(cell, data, r, c, onCommit, flushCell, onConvertToMd, onConvertToHtml, selOps, syncCell, queueInput, flushInput, refocusCell, projectCell);
                 if (this.el.style.display === 'none') this.present();
                 else this.scheduleRepositionRetries();
         }
@@ -729,6 +768,7 @@ export class Toolbar {
                 queueInput: (() => void) | null,
                 flushInput: (() => void) | null,
                 refocusCell: ((r: number, c: number, sel: { a: number; b: number } | null) => void) | null,
+                projectCell: (() => void) | null,
         ) {
                 this.cell = cell;
                 this.data = data;
@@ -743,6 +783,7 @@ export class Toolbar {
                 this.queueInput = queueInput;
                 this.flushInput = flushInput;
                 this.refocusCell = refocusCell;
+                this.projectCell = projectCell;
         }
 
         /** 浮窗上屏（含首次出现的入场动画与随后的位置重算） */
@@ -812,6 +853,7 @@ export class Toolbar {
                 this.queueInput = null;
                 this.flushInput = null;
                 this.refocusCell = null;
+                this.projectCell = null;
 
                 // 延时重置动画标记：若短时间内再次 show（表格内切单元格），取消此计时器
                 if (this.animatedTimer !== null) window.clearTimeout(this.animatedTimer);

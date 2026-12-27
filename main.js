@@ -19,10 +19,11 @@ var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: tru
 // src/main.ts
 var main_exports = {};
 __export(main_exports, {
-  default: () => VtPlugin
+  default: () => VtPlugin,
+  resolveEffectiveToolbarMode: () => resolveEffectiveToolbarMode
 });
 module.exports = __toCommonJS(main_exports);
-var import_obsidian6 = require("obsidian");
+var import_obsidian7 = require("obsidian");
 
 // src/builder.ts
 var RC_HANDLE_RE = /<div\s+class="vt-rc-handle[^"]*"[^>]*>\s*<\/div>/gi;
@@ -800,7 +801,7 @@ function toggleTodoMark(html, idx, checked) {
 }
 
 // src/render.ts
-var import_obsidian4 = require("obsidian");
+var import_obsidian5 = require("obsidian");
 
 // src/compat.ts
 function compatExecCommand(doc, cmd, value) {
@@ -1360,6 +1361,22 @@ var GRIP = _isTouch ? 24 : 16;
 var GRIP_COL = _isTouch ? 16 : 12;
 var GAP = 2;
 var EDGE_GAP_TOUCH = 26;
+function computeColGripBox(opts) {
+  const top = Math.max(
+    opts.docTop + opts.gap,
+    Math.min(opts.tableTop - opts.gripHeight - opts.gap, opts.docBottom - opts.gripHeight - 2)
+  );
+  const colBarTop = Math.max(opts.docTop + 2, opts.wrapTop);
+  const colBarOverlapsVertically = top + opts.gripHeight > colBarTop;
+  const colBarPushedInward = opts.docRight - 18 < opts.wrapRight + 2;
+  const rightLimit = opts.isTouch && colBarOverlapsVertically && colBarPushedInward ? Math.min(opts.wrapRight, opts.docRight - opts.edgeGapTouch) : opts.wrapRight;
+  const visL = Math.max(opts.colLeft, opts.wrapLeft);
+  const visR = Math.min(opts.colLeft + opts.colWidth, rightLimit);
+  const visW = visR - visL;
+  if (visW <= 0)
+    return null;
+  return { left: visL, top, width: visW, height: opts.gripHeight };
+}
 var lastMouse = null;
 var persistedRC = null;
 var activeUid = null;
@@ -1440,10 +1457,12 @@ function bindRowColDrag(table, data, wrap, editing, hooks) {
   const placeGrips = () => {
     const tb = tableRect();
     const wr = wrap.getBoundingClientRect();
-    const rightLimit = _isTouch ? wr.right - EDGE_GAP_TOUCH : wr.right;
+    const wrapRight = wrap.clientWidth > 0 ? wr.left + wrap.clientWidth : wr.right;
     const scroller = wrap.closest(".cm-scroller");
-    const docTop = scroller ? scroller.getBoundingClientRect().top : 0;
-    const docBottom = scroller ? scroller.getBoundingClientRect().bottom : window.innerHeight;
+    const scRect = scroller ? scroller.getBoundingClientRect() : null;
+    const docTop = scRect ? scRect.top : 0;
+    const docBottom = scRect ? scRect.bottom : window.innerHeight;
+    const docRight = scRect ? scRect.right : window.innerWidth;
     rows.forEach((tr, r) => {
       const g = rowGrips[r];
       if (!g.classList.contains("vt-drag-on"))
@@ -1465,19 +1484,30 @@ function bindRowColDrag(table, data, wrap, editing, hooks) {
     colGrips.forEach((g, c) => {
       if (!g.classList.contains("vt-drag-on"))
         return;
-      const cl = colX(c) + tb.left;
-      const visL = Math.max(cl, wr.left);
-      const visR = Math.min(cl + colW(c), rightLimit);
-      const visW = visR - visL;
-      if (visW <= 0) {
+      const box = computeColGripBox({
+        colLeft: colX(c) + tb.left,
+        colWidth: colW(c),
+        wrapLeft: wr.left,
+        wrapRight,
+        wrapTop: wr.top,
+        tableTop: tb.top,
+        docTop,
+        docBottom,
+        docRight,
+        gripHeight: GRIP_COL,
+        gap: GAP,
+        isTouch: _isTouch,
+        edgeGapTouch: EDGE_GAP_TOUCH
+      });
+      if (!box) {
         g.style.display = `none`;
         return;
       }
       g.style.display = ``;
-      g.style.left = `${visL}px`;
-      g.style.top = `${Math.max(docTop + GAP, Math.min(tb.top - GRIP_COL - GAP, docBottom - GRIP_COL - 2))}px`;
-      g.style.width = `${visW}px`;
-      g.style.height = `${GRIP_COL}px`;
+      g.style.left = `${box.left}px`;
+      g.style.top = `${box.top}px`;
+      g.style.width = `${box.width}px`;
+      g.style.height = `${box.height}px`;
     });
   };
   const apply = () => {
@@ -1671,7 +1701,7 @@ function bindRowColDrag(table, data, wrap, editing, hooks) {
     startDrag(e, dir, from, e.shiftKey);
     window.addEventListener("pointermove", onDragMove);
     window.addEventListener("pointerup", onDragUp);
-    window.addEventListener("pointercancel", onDragUp);
+    window.addEventListener("pointercancel", onDragCancel);
   };
   const onDragMove = (e) => {
     if (!drag)
@@ -1705,10 +1735,19 @@ function bindRowColDrag(table, data, wrap, editing, hooks) {
       showLine(true, ly, table.offsetWidth, bad);
     }
   };
-  const onDragUp = (e) => {
+  const detachDragListeners = () => {
     window.removeEventListener("pointermove", onDragMove);
     window.removeEventListener("pointerup", onDragUp);
-    window.removeEventListener("pointercancel", onDragUp);
+    window.removeEventListener("pointercancel", onDragCancel);
+  };
+  const onDragCancel = () => {
+    detachDragListeners();
+    drag = null;
+    hideLine();
+    apply();
+  };
+  const onDragUp = (e) => {
+    detachDragListeners();
     const d = drag;
     drag = null;
     hideLine();
@@ -1720,7 +1759,7 @@ function bindRowColDrag(table, data, wrap, editing, hooks) {
       apply();
       return;
     }
-    if (d.badNow) {
+    if (d.badNow || d.curB === d.from) {
       apply();
       return;
     }
@@ -1758,12 +1797,16 @@ function bindRowColDrag(table, data, wrap, editing, hooks) {
     apply();
   };
   for (let r = 0; r < rows.length; r++) {
-    if (rowOk[r])
+    if (rowOk[r]) {
+      rowGrips[r].addEventListener("touchstart", (e) => e.preventDefault(), { passive: false });
       rowGrips[r].addEventListener("pointerdown", onGripDown("row", r));
+    }
   }
   for (let c = 0; c < cols; c++) {
-    if (colOk[c])
+    if (colOk[c]) {
+      colGrips[c].addEventListener("touchstart", (e) => e.preventDefault(), { passive: false });
       colGrips[c].addEventListener("pointerdown", onGripDown("col", c));
+    }
   }
   const cleanup = () => {
     rowGrips.forEach((g) => g.remove());
@@ -1790,8 +1833,9 @@ function bindRowColDrag(table, data, wrap, editing, hooks) {
   };
   window.requestAnimationFrame(tick);
   const onScroll = () => {
-    if (!drag && rowGrips.some((g) => g.classList.contains("vt-drag-on")))
+    if (!drag && (rowGrips.some((g) => g.classList.contains("vt-drag-on")) || colGrips.some((g) => g.classList.contains("vt-drag-on")))) {
       placeGrips();
+    }
   };
   wrap.addEventListener("scroll", onScroll, { passive: true });
   if (persistedRC) {
@@ -3520,6 +3564,7 @@ function parseTrustedHtml(html) {
 }
 
 // src/wysiwyg.ts
+var import_obsidian3 = require("obsidian");
 var HTML_PAIR_TAGS = /* @__PURE__ */ new Set([
   "b",
   "i",
@@ -5985,9 +6030,11 @@ function handleCopyCut(td, st, e, type) {
   if (!rng)
     return;
   if (type === "copy") {
-    try {
-      e.clipboardData?.setData(VTABLE_SRC_MIME, projectSource(td).slice(rng.a, rng.b));
-    } catch {
+    if (!import_obsidian3.Platform.isAndroidApp) {
+      try {
+        e.clipboardData?.setData(VTABLE_SRC_MIME, projectSource(td).slice(rng.a, rng.b));
+      } catch {
+      }
     }
     return;
   }
@@ -6016,7 +6063,7 @@ function handleCopyCut(td, st, e, type) {
 }
 
 // src/modes.ts
-var import_obsidian3 = require("obsidian");
+var import_obsidian4 = require("obsidian");
 var cornerBinds = (wrap) => wrap;
 var MODE_HINTS = {
   OL: "\u539F\u59CB\u6362\u884C\u6A21\u5F0F",
@@ -6038,7 +6085,7 @@ var ModeSwitcher = class {
       btn.dataset.mode = mode;
       btn.title = MODE_HINTS[mode];
       btn.setAttribute("aria-label", MODE_HINTS[mode]);
-      (0, import_obsidian3.setIcon)(btn, MODE_ICONS[mode]);
+      (0, import_obsidian4.setIcon)(btn, MODE_ICONS[mode]);
       btn.addEventListener("mousedown", (e) => {
         e.preventDefault();
         document.body.dataset.vtModeClick = "1";
@@ -6065,18 +6112,24 @@ var ModeSwitcher = class {
     });
   }
 };
+function shouldShowHsBar(opts) {
+  return opts.scrollWidth > opts.clientWidth + 1;
+}
 function applyModeStyles(wrap, table, data, hsBar) {
   table.removeClass("vt-mode-ol", "vt-mode-hs", "vt-mode-rc");
   table.addClass(`vt-mode-${data.mode.toLowerCase()}`);
+  const isOl = data.mode === "OL";
   const isHs = data.mode === "HS";
   const isRc = data.mode === "RC";
+  wrap.toggleClass("vt-ol-scroll", isOl);
   wrap.toggleClass("vt-hs-scroll", isHs);
   wrap.toggleClass("vt-rc-scroll", isRc);
   if (hsBar) {
-    if (isRc)
-      hsBar.style.display = wrap.scrollWidth > wrap.clientWidth + 1 ? "block" : "none";
-    else
-      hsBar.style.display = isHs ? "block" : "none";
+    hsBar.style.display = shouldShowHsBar({
+      mode: data.mode,
+      scrollWidth: wrap.scrollWidth,
+      clientWidth: wrap.clientWidth
+    }) ? "block" : "none";
   }
   if (data.mode !== "RC") {
     table.querySelectorAll("tr, td, col").forEach((el) => {
@@ -6124,12 +6177,12 @@ function setupHsScrollBar(wrap, barEl) {
   if (!track || !thumb)
     return;
   const syncThumb = () => {
-    if (!wrap.hasClass("vt-hs-scroll") && !wrap.hasClass("vt-rc-scroll")) {
+    if (!wrap.hasClass("vt-ol-scroll") && !wrap.hasClass("vt-hs-scroll") && !wrap.hasClass("vt-rc-scroll")) {
       barEl.style.display = `none`;
       return;
     }
     const maxScroll = wrap.scrollWidth - wrap.clientWidth;
-    if (maxScroll <= 0) {
+    if (maxScroll <= 1) {
       barEl.style.display = `none`;
       return;
     }
@@ -6137,7 +6190,7 @@ function setupHsScrollBar(wrap, barEl) {
     const ratio = wrap.clientWidth / wrap.scrollWidth;
     const thumbW = Math.max(24, track.clientWidth * ratio);
     thumb.style.width = `${thumbW}px`;
-    const maxThumbLeft = track.clientWidth - thumbW;
+    const maxThumbLeft = Math.max(0, track.clientWidth - thumbW);
     thumb.style.left = `${maxScroll > 0 ? wrap.scrollLeft / maxScroll * maxThumbLeft : 0}px`;
   };
   wrap.addEventListener("scroll", syncThumb);
@@ -6163,6 +6216,8 @@ function setupHsScrollBar(wrap, barEl) {
     const trackW = track.clientWidth;
     const thumbW = thumb.offsetWidth;
     const maxThumbLeft = trackW - thumbW;
+    if (maxThumbLeft <= 0)
+      return;
     const newLeft = Math.max(0, Math.min(maxThumbLeft, startLeft + (e.clientX - startX)));
     const maxScroll = wrap.scrollWidth - wrap.clientWidth;
     wrap.scrollLeft = maxScroll > 0 ? newLeft / maxThumbLeft * maxScroll : 0;
@@ -6216,7 +6271,7 @@ function bindRcResizeHandles(table, data, editing, onUpdate, enabled = true, min
     }
     return null;
   };
-  const hit = import_obsidian3.Platform.isMobile || import_obsidian3.Platform.isTablet ? 12 : 6;
+  const hit = import_obsidian4.Platform.isMobile || import_obsidian4.Platform.isTablet ? 12 : 6;
   const placeHandles = () => {
     const tableRect0 = table.getBoundingClientRect();
     const visL = wrap.scrollLeft;
@@ -6480,13 +6535,13 @@ function autoExpandRowHeight(td, data, r, contentChanged) {
 var mathJaxReady = null;
 function ensureMathJax() {
   if (!mathJaxReady)
-    mathJaxReady = (0, import_obsidian4.loadMathJax)();
+    mathJaxReady = (0, import_obsidian5.loadMathJax)();
   return mathJaxReady;
 }
 function scheduleMathRender(root) {
   void ensureMathJax().then(() => {
     if (renderMathInNode(root))
-      void (0, import_obsidian4.finishRenderMath)();
+      void (0, import_obsidian5.finishRenderMath)();
   });
 }
 var activeController = null;
@@ -6628,6 +6683,78 @@ function shouldHoldAutoSaveWhileEditing(opts) {
     return false;
   return opts.focusInEditableCell || opts.focusInImeSink;
 }
+function shouldProjectDomIntoGrid(gridStructureDirty) {
+  return !gridStructureDirty;
+}
+function shouldFlushOnOutsidePointer(opts) {
+  return !opts.isVtableUi && !opts.isAnyTable && !opts.inEditor;
+}
+function resolveClipboardWriteStrategy(isAndroidApp) {
+  return isAndroidApp ? "text-only" : "rich";
+}
+function resolveClipboardReadStrategy(isAndroidApp) {
+  return isAndroidApp ? "text-only" : "rich";
+}
+function isCompactPhoneScreen(opts) {
+  if (opts.isTablet)
+    return false;
+  if (opts.isPhone)
+    return true;
+  return Math.min(opts.viewportW, opts.viewportH) < 600;
+}
+function computeFirstRowsMaxHeight(opts) {
+  const count = Math.max(1, opts.count ?? 2);
+  if (!opts.rowBottoms.length)
+    return Math.max(80, opts.maxViewportHeight);
+  const idx = Math.min(count, opts.rowBottoms.length) - 1;
+  const raw = Math.ceil(opts.rowBottoms[idx] - opts.containerTop + opts.padBottom + 2);
+  return Math.max(64, Math.min(raw, Math.max(64, opts.maxViewportHeight)));
+}
+function isPointInRects(rects, x, y, pad = 4) {
+  for (const r of rects) {
+    if (x >= r.left - pad && x <= r.right + pad && y >= r.top - pad && y <= r.bottom + pad) {
+      return true;
+    }
+  }
+  return false;
+}
+function shouldSelectCellOnDoubleTap(opts) {
+  return !opts.hitText && !opts.hadTextSelectionBeforeTap;
+}
+function computePopoverMenuPos(opts) {
+  const margin = opts.margin ?? 8;
+  const gap = opts.gap ?? 12;
+  const centerX = (opts.anchorRect.left + opts.anchorRect.right) / 2;
+  const rawLeft = centerX - opts.menuW / 2;
+  const maxLeft = Math.max(margin, opts.viewportW - opts.menuW - margin);
+  const left = Math.round(Math.max(margin, Math.min(rawLeft, maxLeft)));
+  const preferBelow = opts.preferBelow !== false;
+  const belowTop = opts.anchorRect.bottom + gap;
+  const aboveTop = opts.anchorRect.top - opts.menuH - gap;
+  const fitsBelow = belowTop + opts.menuH <= opts.viewportH - margin;
+  const fitsAbove = aboveTop >= margin;
+  let top;
+  if (preferBelow) {
+    top = fitsBelow ? belowTop : fitsAbove ? aboveTop : belowTop;
+  } else {
+    top = fitsAbove ? aboveTop : fitsBelow ? belowTop : aboveTop;
+  }
+  const maxTop = Math.max(margin, opts.viewportH - opts.menuH - margin);
+  top = Math.round(Math.max(margin, Math.min(top, maxTop)));
+  return { left, top };
+}
+function shouldAutoOpenSelectionMenu(opts) {
+  if (!opts.isMobileOrTablet || opts.isComposing || !opts.hasRange || !opts.rangeKey)
+    return false;
+  if (opts.lastDismissedKey === opts.rangeKey)
+    return false;
+  if (opts.menuAlreadyOpenForKey === opts.rangeKey)
+    return false;
+  return true;
+}
+function shouldIncludeCustomClipboardMime(isAndroidApp) {
+  return !isAndroidApp;
+}
 function shouldTreatAsUserMovedFocusAway(opts) {
   if (!opts.holder || !opts.holder.isConnected)
     return false;
@@ -6635,7 +6762,7 @@ function shouldTreatAsUserMovedFocusAway(opts) {
     return false;
   if (opts.isImeSink)
     return false;
-  if (opts.holder.closest(".vt-bar, .vt-bottom-bar, .vt-c-strip, .vt-a-strip"))
+  if (opts.holder.closest(".vt-bar, .vt-bottom-bar, .vt-c-strip, .vt-a-strip, .vt-pop-menu"))
     return false;
   if (!opts.isStealLike)
     return true;
@@ -7005,6 +7132,7 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
     }
   }
   let pendingDirty = false;
+  let gridStructureDirty = false;
   let lastCommittedSource = source;
   {
     const rawCommit = onCommit;
@@ -7061,7 +7189,7 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
     const chartBtn = document.body.createDiv({ cls: "vt-chart-btn" });
     chartBtn.dataset.vtUid = chartUid;
     chartBtn.setAttribute("aria-label", t("\u8F6C\u6362\u4E3A\u56FE\u8868", "Convert to chart"));
-    (0, import_obsidian4.setIcon)(chartBtn, "bar-chart-3");
+    (0, import_obsidian5.setIcon)(chartBtn, "bar-chart-3");
     chartBtn.addEventListener("click", (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
@@ -7190,6 +7318,8 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
     }
   };
   const flushActiveCell = () => {
+    if (!shouldProjectDomIntoGrid(gridStructureDirty))
+      return;
     let active = document.activeElement;
     if (!active?.matches("td") || !table.contains(active)) {
       active = toolbarAnchorCell();
@@ -7214,6 +7344,8 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
     onOpenLink(link);
   };
   const flushCommit = () => {
+    if (!shouldProjectDomIntoGrid(gridStructureDirty))
+      return;
     flushInputCommit(true);
     if (table.isConnected) {
       projectActiveCellNow();
@@ -7277,6 +7409,8 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
     onCommit(out);
   };
   const projectActiveCellNow = () => {
+    if (!shouldProjectDomIntoGrid(gridStructureDirty))
+      return;
     let active = document.activeElement;
     if (!active?.matches("td") || !table.contains(active)) {
       active = toolbarAnchorCell();
@@ -7316,7 +7450,7 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
       window.clearTimeout(inputCommitTimer);
       inputCommitTimer = null;
     }
-    if (!table.isConnected) {
+    if (!table.isConnected || !shouldProjectDomIntoGrid(gridStructureDirty)) {
       inputCommitFirstAt = 0;
       return;
     }
@@ -7350,6 +7484,8 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
     commit(true);
   };
   const queueInputCommit = () => {
+    if (!shouldProjectDomIntoGrid(gridStructureDirty))
+      return;
     projectActiveCellNow();
     const inComp = !!(imeSink && imeSinkComposing) || isStrictComposingWithin(table);
     const focusInEditableCell = isFocusedInEditableCell();
@@ -7440,6 +7576,8 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
       onDragStart: () => flushActiveCell(),
       onMutate: (focus) => {
         pendingFocusRestore = focus ? { r: focus.r, c: focus.c, caretAtEnd: false } : { r: focusedR, c: focusedC, caretAtEnd: false };
+        gridStructureDirty = true;
+        pendingDirty = false;
         onCommit(serialize(data));
       }
     });
@@ -7483,7 +7621,7 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
         f.end = textOffsetEnd ?? null;
       }
     }
-    if (import_obsidian4.Platform.isIosApp) {
+    if (import_obsidian5.Platform.isIosApp) {
       window.requestAnimationFrame(() => {
         if (td.isConnected && document.activeElement === td && !isImeBusyCell(td))
           place();
@@ -7659,6 +7797,16 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
     c2: Math.max(c1, c2)
   }, grid, anchorIndex);
   const renderSel = (extra) => {
+    const hasSel = selRects.length > 0 || !!extra;
+    wrap.classList.toggle("vt-has-sel", hasSel);
+    if (hasSel) {
+      const dom = window.getSelection();
+      if (dom && !dom.isCollapsed && dom.rangeCount > 0 && table.contains(dom.getRangeAt(0).startContainer)) {
+        dom.removeAllRanges();
+      }
+      if (activeCompactMenu?.autoOpened)
+        closeCompactCellMenu();
+    }
     if (selRects.length)
       selectionOwner = controller;
     else if (!extra && selectionOwner === controller)
@@ -7788,7 +7936,7 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
       onCommit(after);
     }
   });
-  const mobileFillOff = (import_obsidian4.Platform.isMobile || import_obsidian4.Platform.isTablet) && !settings.enableMobileFillHandle;
+  const mobileFillOff = (import_obsidian5.Platform.isMobile || import_obsidian5.Platform.isTablet) && !settings.enableMobileFillHandle;
   let fillHandle = !settings.enableFillHandle || mobileFillOff ? null : new FillHandle({
     cellTd: (r, c) => cellMap[r]?.[c] ?? null,
     cellValue: (r, c) => grid[r]?.[c]?.t ?? "",
@@ -7834,6 +7982,26 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
   table.addEventListener("focusin", () => {
     window.requestAnimationFrame(() => window.requestAnimationFrame(syncFillHandle));
   });
+  const flushPendingOnLeave = () => {
+    if (!shouldProjectDomIntoGrid(gridStructureDirty) || !el.isConnected)
+      return;
+    projectActiveCellNow();
+    flushDiagZone();
+    if (inputCommitTimer != null) {
+      window.clearTimeout(inputCommitTimer);
+      inputCommitTimer = null;
+    }
+    inputCommitFirstAt = 0;
+    if (!pendingDirty)
+      return;
+    const next = serialize(data);
+    if (next === lastCommittedSource) {
+      pendingDirty = false;
+      return;
+    }
+    pendingDirty = false;
+    commit(false);
+  };
   let pardonRibbon = false;
   const onOutsidePointer = (e) => {
     if (!el.isConnected) {
@@ -7841,13 +8009,23 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
       return;
     }
     const t2 = e.target;
-    pardonRibbon = !!(t2 && !el.contains(t2) && t2.closest?.(".workspace-ribbon"));
-    if (!t2 || el.contains(t2) || t2.closest?.(".vt-bar, .vt-bottom-bar, .vt-c-strip, .vt-a-strip, .vt-drag-grip, .vt-ghost, .vt-sort-pill, .menu, .modal, .modal-container, .suggestion-container, .workspace-ribbon, .prompt"))
+    const isRibbon = !!(t2 && !el.contains(t2) && t2.closest?.(".workspace-ribbon"));
+    pardonRibbon = isRibbon;
+    const isVtableUi = !!t2?.closest?.(".vt-bar, .vt-bottom-bar, .vt-c-strip, .vt-a-strip, .vt-pop-menu, .vt-drag-grip, .vt-ghost, .vt-sort-pill, .vt-edge-bar, .vt-fill-handle, .vt-fill-dots, .vt-fill-menu, .vt-rc-handle, .menu, .modal, .modal-container, .suggestion-container, .prompt");
+    const isAnyTable = !!t2?.closest?.(".vtable-container");
+    const inEditor = !!t2?.closest?.(".cm-editor");
+    if (!t2 || el.contains(t2))
       return;
-    if (t2.closest?.(".vtable-container"))
+    if (shouldFlushOnOutsidePointer({ inEditor, isVtableUi, isAnyTable })) {
+      flushPendingOnLeave();
+    }
+    if (isVtableUi || isRibbon)
+      return;
+    if (isAnyTable)
       return;
     lastOutsidePointerAt = Date.now();
     clearSelection();
+    closeCompactCellMenu();
     toolbar.hide();
   };
   document.addEventListener("pointerdown", onOutsidePointer, true);
@@ -7905,7 +8083,7 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
     e.stopPropagation();
     lastSelDeleteAt = Date.now();
     if (!isFullRow && !isFullCol) {
-      new import_obsidian4.Notice("\u4EC5\u652F\u6301\u6574\u884C\u6216\u6574\u5217\u9009\u533A\u7684\u5220\u9664\uFF08Ctrl+Delete\uFF09");
+      new import_obsidian5.Notice("\u4EC5\u652F\u6301\u6574\u884C\u6216\u6574\u5217\u9009\u533A\u7684\u5220\u9664\uFF08Ctrl+Delete\uFF09");
       clearSelection();
       return;
     }
@@ -8055,7 +8233,7 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
     if (pendingFocusRestore || pendingSelectionRestore && (!table.isConnected || Date.now() - pendingSelectionRestore.at < 1e3))
       return;
     const related = e.relatedTarget;
-    if (related && (el.contains(related) || related.closest(".vt-bar, .vt-bottom-bar, .vt-c-strip, .vt-a-strip, .vt-drag-grip, .vt-ghost, .vt-sort-pill, .menu, .modal, .modal-container, .suggestion-container, .workspace-ribbon, .prompt")))
+    if (related && (el.contains(related) || related.closest(".vt-bar, .vt-bottom-bar, .vt-c-strip, .vt-a-strip, .vt-pop-menu, .vt-drag-grip, .vt-ghost, .vt-sort-pill, .menu, .modal, .modal-container, .suggestion-container, .workspace-ribbon, .prompt")))
       return;
     if (!related && pardonRibbon) {
       pardonRibbon = false;
@@ -8111,6 +8289,40 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
     window.addEventListener("pointerup", gestureUp);
     window.addEventListener("pointercancel", gestureUp);
   };
+  let hadTextSelBeforeTap = false;
+  const isPointOnCellText = (td, x, y) => {
+    try {
+      const rects = [];
+      const walker = document.createTreeWalker(td, NodeFilter.SHOW_TEXT);
+      let node;
+      while (node = walker.nextNode()) {
+        if (!node.nodeValue || !node.nodeValue.trim())
+          continue;
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        for (const r of Array.from(range.getClientRects())) {
+          if (r.width > 0.5 && r.height > 0.5)
+            rects.push(r);
+        }
+      }
+      for (const el2 of Array.from(td.querySelectorAll('img, input[type="checkbox"]'))) {
+        const r = el2.getBoundingClientRect();
+        if (r.width > 0.5 && r.height > 0.5)
+          rects.push(r);
+      }
+      if (!rects.length)
+        return false;
+      return isPointInRects(rects, x, y, 4);
+    } catch {
+      return false;
+    }
+  };
+  wrap.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0)
+      return;
+    const dom = window.getSelection();
+    hadTextSelBeforeTap = !!(dom && !dom.isCollapsed && dom.rangeCount > 0 && table.contains(dom.getRangeAt(0).startContainer));
+  }, true);
   wrap.addEventListener("pointerup", (e) => {
     if (e.button !== 0)
       return;
@@ -8126,6 +8338,10 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
     const now = performance.now();
     if (lastTap && now - lastTap.t < 350 && Math.abs(e.clientX - lastTap.x) < 30 && Math.abs(e.clientY - lastTap.y) < 30 && lastTap.r === r && lastTap.c === c) {
       lastTap = null;
+      const hitText = isPointOnCellText(td, e.clientX, e.clientY);
+      if (!shouldSelectCellOnDoubleTap({ hitText, hadTextSelectionBeforeTap: hadTextSelBeforeTap })) {
+        return;
+      }
       const dom = window.getSelection();
       if (dom && !dom.isCollapsed)
         dom.removeAllRanges();
@@ -8244,7 +8460,7 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
     )),
     delRows: () => {
       if (selRowCount(selRects) >= grid.length) {
-        new import_obsidian4.Notice("\u81F3\u5C11\u9700\u8981\u4FDD\u7559\u4E00\u884C");
+        new import_obsidian5.Notice("\u81F3\u5C11\u9700\u8981\u4FDD\u7559\u4E00\u884C");
         clearSelection();
         return;
       }
@@ -8279,7 +8495,7 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
     )),
     delCols: () => {
       if (selColCount(selRects) >= (grid[0]?.length ?? 0)) {
-        new import_obsidian4.Notice("\u81F3\u5C11\u9700\u8981\u4FDD\u7559\u4E00\u5217");
+        new import_obsidian5.Notice("\u81F3\u5C11\u9700\u8981\u4FDD\u7559\u4E00\u5217");
         clearSelection();
         return;
       }
@@ -8295,7 +8511,7 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
       if (!selRects.length)
         return;
       if (!isSolidUnion(selRects)) {
-        new import_obsidian4.Notice("\u6240\u9009\u533A\u57DF\u4E0D\u662F\u5B8C\u6574\u77E9\u5F62\uFF0C\u65E0\u6CD5\u5408\u5E76");
+        new import_obsidian5.Notice("\u6240\u9009\u533A\u57DF\u4E0D\u662F\u5B8C\u6574\u77E9\u5F62\uFF0C\u65E0\u6CD5\u5408\u5E76");
         return;
       }
       const bounds = unionSelBounds(selRects);
@@ -8312,7 +8528,7 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
           targets.push([r, c]);
       });
       if (!targets.length) {
-        new import_obsidian4.Notice("\u6240\u9009\u533A\u57DF\u6CA1\u6709\u5408\u5E76\u5355\u5143\u683C");
+        new import_obsidian5.Notice("\u6240\u9009\u533A\u57DF\u6CA1\u6709\u5408\u5E76\u5355\u5143\u683C");
         return;
       }
       const wasFocusedAnchor = targets.some(([r, c]) => r === focusedR && c === focusedC);
@@ -8678,7 +8894,8 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
       toolbarSyncCell,
       toolbarQueueInput,
       toolbarFlushInput,
-      toolbarRefocus
+      toolbarRefocus,
+      projectActiveCellNow
     ];
     if (rebind)
       toolbar.rebind(...args);
@@ -8692,10 +8909,15 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
     showEditingUi();
     updateEdgeBars();
     syncFillHandle();
-    if (import_obsidian4.Platform.isDesktop && !settings.enableDesktopToolbar)
-      return;
-    if ((import_obsidian4.Platform.isMobile || import_obsidian4.Platform.isTablet) && !settings.enableMobileToolbar)
-      return;
+    if (import_obsidian5.Platform.isDesktop) {
+      if (!settings.enableDesktopToolbar)
+        return;
+      toolbar.setBottomBar((settings.desktopToolbarStyle ?? "floating") === "bottom");
+    } else {
+      if (!settings.enableMobileToolbar)
+        return;
+      toolbar.setBottomBar((settings.mobileToolbarStyle ?? "floating") === "bottom");
+    }
     toolbarBind(td, r, c, false);
   };
   const ensureSelectionBar = () => {
@@ -8833,7 +9055,7 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
       return handoverOut;
     },
     takeOver: (incoming) => {
-      if (!pendingDirty)
+      if (!shouldProjectDomIntoGrid(gridStructureDirty) || !pendingDirty)
         return null;
       const mine = serialize(data);
       if (sameSource(mine, incoming))
@@ -8984,7 +9206,7 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
           return;
         }
         const { r: r2, c: c2 } = tdCoords(td);
-        if ((import_obsidian4.Platform.isMobile || import_obsidian4.Platform.isTablet) && selRects.length) {
+        if ((import_obsidian5.Platform.isMobile || import_obsidian5.Platform.isTablet) && selRects.length) {
           if (selRects.some((rc) => rectContains(rc, r2, c2)))
             clearSelection();
           else
@@ -9069,6 +9291,8 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
         updateEdgeBars();
       };
       td.addEventListener("blur", (e) => {
+        if (!shouldProjectDomIntoGrid(gridStructureDirty))
+          return;
         {
           const rel = e.relatedTarget;
           const toPopup = !!rel && !!rel.closest(".vt-c-strip, .vt-a-strip");
@@ -9233,6 +9457,8 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
           if (grid.length > 1) {
             flushActiveCell();
             deleteRow(grid, focusedR);
+            gridStructureDirty = true;
+            pendingDirty = false;
             pendingFocusRestore = { r: Math.min(focusedR, grid.length - 1), c: focusedC, caretAtEnd: false };
             onCommit(serialize(data));
           }
@@ -9331,18 +9557,160 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
           clearSelection();
         let textSel = null;
         if (!inSelection && isWysiwyg(td)) {
-          flushActiveCell();
+          projectActiveCellNow();
           const sr = selectionSourceRange(td);
           if (sr && sr.b > sr.a)
             textSel = { a: sr.a, b: sr.b };
         }
+        let anchorRect = null;
+        const domSel = window.getSelection();
+        if (!inSelection && domSel && domSel.rangeCount > 0 && !domSel.isCollapsed && td.contains(domSel.getRangeAt(0).startContainer)) {
+          const rr = domSel.getRangeAt(0).getBoundingClientRect();
+          if (rr.width > 0 || rr.height > 0)
+            anchorRect = { left: rr.left, top: rr.top, right: rr.right, bottom: rr.bottom };
+        }
+        const inPlaceApply = (rr, cc, nextSrc, caret, sel) => {
+          suppressAutoMenuUntil = Date.now() + 700;
+          const cellTd = cellMap[rr]?.[cc];
+          if (cellTd && cellTd.isConnected && isWysiwyg(cellTd)) {
+            resyncCellFromSource(cellTd, nextSrc);
+            if (sel) {
+              setRangeAtSourceOffsets(cellTd, sel.a, sel.b);
+              lastCaretRC = { r: rr, c: cc };
+              lastCaretOffset = sel.a;
+              lastCaretEnd = sel.b;
+              syncTableFocusCaret(rr, cc);
+            } else {
+              const off = Math.min(caret, nextSrc.length);
+              placeCaretAtSourceOffset(cellTd, off);
+              lastCaretRC = { r: rr, c: cc };
+              lastCaretOffset = off;
+              lastCaretEnd = null;
+              syncTableFocusCaret(rr, cc);
+            }
+          } else if (cellTd && cellTd.isConnected) {
+            populateCell(cellTd, nextSrc, grid, sourcePath, resolveImage, onTodoToggle(rr, cc), handleOpenLink);
+            cellTd.dataset.vtView = "view";
+            scheduleMathRender(cellTd);
+          }
+          pendingDirty = true;
+          queueInputCommit();
+        };
         showCellMenu(e, data, r2, c2, toolbar, flushActiveCell, (shift) => {
           applyFocusRestore(shift?.dr ?? 0, shift?.dc ?? 0, shift?.resetCaret ?? false);
           onCommit(serialize(data));
-        }, setMode, inSelection ? selOps : null, settings, obsidianCommand, textSel, td, onPickColor);
+        }, setMode, inSelection ? selOps : null, settings, obsidianCommand, textSel, td, onPickColor, {
+          projectCell: projectActiveCellNow,
+          applyInPlace: inPlaceApply,
+          useCompactPopover: import_obsidian5.Platform.isMobile || import_obsidian5.Platform.isTablet,
+          anchorRect
+        });
       });
     });
   });
+  let suppressAutoMenuUntil = 0;
+  if (import_obsidian5.Platform.isMobile || import_obsidian5.Platform.isTablet) {
+    let selMenuTimer = null;
+    let lastDismissedSelKey = null;
+    const onMobileSelectionChange = () => {
+      if (!el.isConnected || !table.isConnected) {
+        if (selMenuTimer !== null)
+          window.clearTimeout(selMenuTimer);
+        document.removeEventListener("selectionchange", onMobileSelectionChange);
+        return;
+      }
+      if (Date.now() < suppressAutoMenuUntil)
+        return;
+      if (selMenuTimer !== null)
+        window.clearTimeout(selMenuTimer);
+      selMenuTimer = window.setTimeout(() => {
+        selMenuTimer = null;
+        if (!table.isConnected || Date.now() < suppressAutoMenuUntil)
+          return;
+        const domSel = window.getSelection();
+        if (!domSel || domSel.rangeCount === 0 || domSel.isCollapsed) {
+          lastDismissedSelKey = null;
+          if (activeCompactMenu?.autoOpened)
+            closeCompactCellMenu();
+          return;
+        }
+        if (selRects.length > 0) {
+          if (table.contains(domSel.getRangeAt(0).startContainer))
+            domSel.removeAllRanges();
+          if (activeCompactMenu?.autoOpened)
+            closeCompactCellMenu();
+          return;
+        }
+        const range = domSel.getRangeAt(0);
+        const startEl = range.startContainer.nodeType === 1 ? range.startContainer : range.startContainer.parentElement;
+        const td = startEl?.closest?.("td");
+        if (!td || !table.contains(td) || !isWysiwyg(td))
+          return;
+        if (!td.contains(range.endContainer))
+          return;
+        if (isImeBusyCell(td))
+          return;
+        const { r, c } = tdCoords(td);
+        if (r < 0 || c < 0 || !grid[r]?.[c] || isDiag(grid[r][c]))
+          return;
+        projectActiveCellNow();
+        const sr = selectionSourceRange(td);
+        if (!sr || sr.b <= sr.a)
+          return;
+        const rangeKey = `${r}:${c}:${sr.a}:${sr.b}`;
+        if (!shouldAutoOpenSelectionMenu({
+          isMobileOrTablet: true,
+          isComposing: isImeBusyCell(td),
+          hasRange: true,
+          rangeKey,
+          lastDismissedKey: lastDismissedSelKey,
+          menuAlreadyOpenForKey: activeCompactMenu?.rangeKey ?? null
+        }))
+          return;
+        const rr = range.getBoundingClientRect();
+        const tr = td.getBoundingClientRect();
+        const anchorRect = rr.width > 0 || rr.height > 0 ? { left: rr.left, top: rr.top, right: rr.right, bottom: rr.bottom } : { left: tr.left, top: tr.top, right: tr.right, bottom: tr.bottom };
+        const inPlaceApply = (rr2, cc2, nextSrc, caret, sel) => {
+          suppressAutoMenuUntil = Date.now() + 700;
+          const cellTd = cellMap[rr2]?.[cc2];
+          if (cellTd && cellTd.isConnected && isWysiwyg(cellTd)) {
+            resyncCellFromSource(cellTd, nextSrc);
+            if (sel) {
+              setRangeAtSourceOffsets(cellTd, sel.a, sel.b);
+              lastCaretRC = { r: rr2, c: cc2 };
+              lastCaretOffset = sel.a;
+              lastCaretEnd = sel.b;
+              syncTableFocusCaret(rr2, cc2);
+            } else {
+              const off = Math.min(caret, nextSrc.length);
+              placeCaretAtSourceOffset(cellTd, off);
+              lastCaretRC = { r: rr2, c: cc2 };
+              lastCaretOffset = off;
+              lastCaretEnd = null;
+              syncTableFocusCaret(rr2, cc2);
+            }
+          }
+          pendingDirty = true;
+          queueInputCommit();
+        };
+        showCellMenu(null, data, r, c, toolbar, flushActiveCell, (shift) => {
+          applyFocusRestore(shift?.dr ?? 0, shift?.dc ?? 0, shift?.resetCaret ?? false);
+          onCommit(serialize(data));
+        }, setMode, null, settings, obsidianCommand, { a: sr.a, b: sr.b }, td, onPickColor, {
+          projectCell: projectActiveCellNow,
+          applyInPlace: inPlaceApply,
+          useCompactPopover: true,
+          anchorRect,
+          autoOpened: true,
+          rangeKey,
+          onDismiss: () => {
+            lastDismissedSelKey = rangeKey;
+          }
+        });
+      }, 320);
+    };
+    document.addEventListener("selectionchange", onMobileSelectionChange);
+  }
   applyModeStyles(wrap, table, data, hsBar);
   bindRcResizeHandles(table, data, false, () => {
   }, settings.enableRcScale, settings.rcMinColWidth, settings.rcMinRowHeight);
@@ -9353,7 +9721,7 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
     if (style !== "none") {
       const cur = suppressed ? "1" : "0";
       if (el.dataset.vtHdrSupp !== void 0 && el.dataset.vtHdrSupp !== cur) {
-        new import_obsidian4.Notice(suppressed ? "\u8868\u5934\u884C\u53C2\u4E0E\u4E86\u7EB5\u5411\u5408\u5E76\uFF0C\u8868\u5934\u5E95\u8272\u5DF2\u6682\u65F6\u505C\u7528" : "\u7EB5\u5411\u5408\u5E76\u5DF2\u62C6\u5206\uFF0C\u8868\u5934\u5E95\u8272\u5DF2\u6062\u590D");
+        new import_obsidian5.Notice(suppressed ? "\u8868\u5934\u884C\u53C2\u4E0E\u4E86\u7EB5\u5411\u5408\u5E76\uFF0C\u8868\u5934\u5E95\u8272\u5DF2\u6682\u65F6\u505C\u7528" : "\u7EB5\u5411\u5408\u5E76\u5DF2\u62C6\u5206\uFF0C\u8868\u5934\u5E95\u8272\u5DF2\u6062\u590D");
       }
       el.dataset.vtHdrSupp = cur;
     } else {
@@ -9421,7 +9789,9 @@ function renderBlock(source, el, toolbar, settings, sourcePath, resolveImage, on
   const finishInitialFocus = (fr, fc) => {
     showEditingUi();
     const td = cellMap[fr]?.[fc];
-    if (td && (import_obsidian4.Platform.isDesktop && settings.enableDesktopToolbar || (import_obsidian4.Platform.isMobile || import_obsidian4.Platform.isTablet) && settings.enableMobileToolbar)) {
+    if (td && (import_obsidian5.Platform.isDesktop && settings.enableDesktopToolbar || (import_obsidian5.Platform.isMobile || import_obsidian5.Platform.isTablet) && settings.enableMobileToolbar)) {
+      const style = import_obsidian5.Platform.isDesktop ? settings.desktopToolbarStyle : settings.mobileToolbarStyle;
+      toolbar.setBottomBar((style ?? "floating") === "bottom");
       toolbarBind(td, fr, fc, false);
     }
     const bringBack = () => {
@@ -9850,7 +10220,7 @@ function splitMath(text) {
     const display = match[1] !== void 0;
     const source = (match[1] ?? match[2] ?? "").trim();
     try {
-      frag.appendChild((0, import_obsidian4.renderMath)(source, display));
+      frag.appendChild((0, import_obsidian5.renderMath)(source, display));
     } catch {
       frag.appendChild(document.createTextNode(match[0]));
     }
@@ -10214,21 +10584,60 @@ function unpackVtCells(json) {
 }
 function writeSystemClipboard(plain, html, vtCells) {
   const clip = navigator.clipboard;
-  const fallback = () => {
+  const legacyCopy = () => {
+    const prevActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     try {
-      void clip?.writeText?.(plain)?.catch?.(() => {
-      });
+      const ta = document.body.createEl("textarea");
+      ta.value = plain;
+      ta.setAttribute("readonly", "");
+      ta.setCssProps({ position: "fixed", opacity: "0", left: "-9999px", top: "0" });
+      ta.focus();
+      ta.select();
+      const ok = compatExecCommand(document, "copy");
+      ta.remove();
+      if (prevActive && prevActive.isConnected)
+        prevActive.focus();
+      return !!ok;
     } catch {
+      if (prevActive && prevActive.isConnected)
+        prevActive.focus();
+      return false;
     }
   };
+  const writePlainOnly = (notifyOnFail) => {
+    const onFail = () => {
+      const ok = legacyCopy();
+      if (!ok && notifyOnFail) {
+        new import_obsidian5.Notice(t("\u5199\u5165\u7CFB\u7EDF\u526A\u8D34\u677F\u5931\u8D25\uFF08\u53EF\u80FD\u672A\u6388\u6743\uFF09", "Failed to write system clipboard"));
+      }
+    };
+    if (!clip || typeof clip.writeText !== "function") {
+      onFail();
+      return;
+    }
+    try {
+      const p = clip.writeText(plain);
+      void p?.catch?.(() => onFail());
+    } catch {
+      onFail();
+    }
+  };
+  if (resolveClipboardWriteStrategy(import_obsidian5.Platform.isAndroidApp) === "text-only") {
+    writePlainOnly(true);
+    return;
+  }
   if (!clip || typeof clip.write !== "function" || typeof ClipboardItem === "undefined") {
-    fallback();
+    writePlainOnly(false);
     return;
   }
   try {
-    void clip.write([new ClipboardItem({ "text/plain": plain, "text/html": html, [VTABLE_CELLS_MIME]: vtCells })]).catch(() => fallback());
+    if (!shouldIncludeCustomClipboardMime(import_obsidian5.Platform.isAndroidApp)) {
+      writePlainOnly(true);
+      return;
+    }
+    void clip.write([new ClipboardItem({ "text/plain": plain, "text/html": html, [VTABLE_CELLS_MIME]: vtCells })]).catch(() => writePlainOnly(false));
   } catch {
-    fallback();
+    writePlainOnly(false);
   }
 }
 function copyCtxToClipboard(ctx) {
@@ -10345,14 +10754,20 @@ function applyClipboardHtml(ctx, html) {
 function pasteCtxFromClipboard(ctx) {
   const clip = navigator.clipboard;
   const byText = () => {
-    void clip?.readText?.()?.then((text) => {
+    if (!clip || typeof clip.readText !== "function") {
+      new import_obsidian5.Notice(t("\u65E0\u6CD5\u8BFB\u53D6\u526A\u8D34\u677F\uFF08\u5F53\u524D\u73AF\u5883\u4E0D\u652F\u6301\uFF09", "Cannot read clipboard (unsupported)"));
+      return;
+    }
+    void clip.readText().then((text) => {
       if (text)
         applyClipboardText(ctx, text);
+      else
+        new import_obsidian5.Notice(t("\u526A\u8D34\u677F\u4E3A\u7A7A", "Clipboard is empty"));
     }).catch(() => {
-      new import_obsidian4.Notice(t("\u65E0\u6CD5\u8BFB\u53D6\u526A\u8D34\u677F\uFF08\u53EF\u80FD\u672A\u6388\u6743\uFF09", "Cannot read clipboard (permission denied)"));
+      new import_obsidian5.Notice(t("\u65E0\u6CD5\u8BFB\u53D6\u526A\u8D34\u677F\uFF08\u53EF\u80FD\u672A\u6388\u6743\uFF09", "Cannot read clipboard (permission denied)"));
     });
   };
-  if (!clip || typeof clip.read !== "function" || typeof ClipboardItem === "undefined") {
+  if (resolveClipboardReadStrategy(import_obsidian5.Platform.isAndroidApp) === "text-only" || !clip || typeof clip.read !== "function" || typeof ClipboardItem === "undefined") {
     byText();
     return;
   }
@@ -10422,7 +10837,7 @@ function alignVCtx(ctx, mode) {
   });
 }
 function noticeNoSelTarget() {
-  new import_obsidian4.Notice(t("\u8BF7\u5148\u9009\u4E2D\u5355\u5143\u683C\u6216\u5355\u5143\u683C\u5185\u7684\u6587\u5B57", "Select some cells or text inside a cell first"));
+  new import_obsidian5.Notice(t("\u8BF7\u5148\u9009\u4E2D\u5355\u5143\u683C\u6216\u5355\u5143\u683C\u5185\u7684\u6587\u5B57", "Select some cells or text inside a cell first"));
 }
 function wrapCtx(ctx, tag) {
   if (ctx.sel && ctx.sel.rects.length) {
@@ -10436,7 +10851,8 @@ function wrapCtx(ctx, tag) {
   const { a, b } = ctx.textSel;
   ctx.applyFragment((src) => {
     const wrapped = toggleWrapTag(src.slice(a, b), tag);
-    return { next: src.slice(0, a) + wrapped + src.slice(b), caret: a + wrapped.length };
+    const end = a + wrapped.length;
+    return { next: src.slice(0, a) + wrapped + src.slice(b), caret: end, sel: { a, b: end } };
   });
 }
 function codeCtx(ctx) {
@@ -10451,7 +10867,8 @@ function codeCtx(ctx) {
   const { a, b } = ctx.textSel;
   ctx.applyFragment((src) => {
     const wrapped = toggleWrapMd(src.slice(a, b), "`");
-    return { next: src.slice(0, a) + wrapped + src.slice(b), caret: a + wrapped.length };
+    const end = a + wrapped.length;
+    return { next: src.slice(0, a) + wrapped + src.slice(b), caret: end, sel: { a, b: end } };
   });
 }
 function clearFormatCtx(ctx) {
@@ -10466,7 +10883,8 @@ function clearFormatCtx(ctx) {
   const { a, b } = ctx.textSel;
   ctx.applyFragment((src) => {
     const stripped = stripInlineFormat(src.slice(a, b));
-    return { next: src.slice(0, a) + stripped + src.slice(b), caret: a + stripped.length };
+    const end = a + stripped.length;
+    return { next: src.slice(0, a) + stripped + src.slice(b), caret: end, sel: { a, b: end } };
   });
 }
 function clearContentCtx(ctx) {
@@ -10705,7 +11123,7 @@ function parseMenuConfig(src) {
   return out;
 }
 function buildCellMenu(settings, ctx, obsidianCommand) {
-  const menu = new import_obsidian4.Menu();
+  const menu = new import_obsidian5.Menu();
   for (const spec of parseMenuConfig(settings.contextMenu || DEFAULT_CONTEXT_MENU)) {
     if (spec.kind === "sep") {
       menu.addSeparator();
@@ -10725,7 +11143,7 @@ function buildCellMenu(settings, ctx, obsidianCommand) {
             cls: "vt-menu-icon" + (act2.checked?.(ctx) ? " is-checked" : ""),
             attr: { "aria-label": t(act2.zh, act2.en) }
           });
-          (0, import_obsidian4.setIcon)(btn, act2.icon || "circle");
+          (0, import_obsidian5.setIcon)(btn, act2.icon || "circle");
           btn.addEventListener("click", (ev) => {
             ev.stopPropagation();
             menu.close();
@@ -10754,7 +11172,195 @@ function buildCellMenu(settings, ctx, obsidianCommand) {
   }
   return menu;
 }
-function showCellMenu(e, data, r, c, toolbar, flushCell, onCommit, setMode, sel, settings, obsidianCommand, textSel, td, onPickColor) {
+var activeCompactMenu = null;
+function closeCompactCellMenu(notifyDismiss = false) {
+  if (!activeCompactMenu)
+    return;
+  const cur = activeCompactMenu;
+  activeCompactMenu = null;
+  cur.cleanup();
+  cur.el.remove();
+  if (notifyDismiss) {
+    cur.el.dispatchEvent(new Event("vt-dismiss"));
+  }
+}
+function showCompactCellMenu(settings, ctx, obsidianCommand, anchorRect, opts) {
+  closeCompactCellMenu(false);
+  const pop = document.body.createDiv({ cls: "vt-pop-menu" });
+  let lastTouchAt = 0;
+  const bindItemPress = (el, fn) => {
+    const run = () => {
+      document.body.dataset.vtBarClick = "1";
+      window.setTimeout(() => {
+        delete document.body.dataset.vtBarClick;
+      }, 250);
+      try {
+        fn();
+      } finally {
+        closeCompactCellMenu(false);
+        opts?.onDismiss?.();
+      }
+    };
+    let touchStartX = 0;
+    let touchStartY = 0;
+    let touchMoved = false;
+    el.addEventListener("touchstart", (ev) => {
+      const pt = ev.touches[0];
+      touchStartX = pt?.clientX ?? 0;
+      touchStartY = pt?.clientY ?? 0;
+      touchMoved = false;
+      document.body.dataset.vtBarClick = "1";
+      window.setTimeout(() => {
+        delete document.body.dataset.vtBarClick;
+      }, 350);
+    }, { passive: true });
+    el.addEventListener("touchmove", (ev) => {
+      const pt = ev.touches[0];
+      if (!pt)
+        return;
+      if (Math.hypot(pt.clientX - touchStartX, pt.clientY - touchStartY) > 8)
+        touchMoved = true;
+    }, { passive: true });
+    el.addEventListener("touchend", (ev) => {
+      if (touchMoved)
+        return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      lastTouchAt = Date.now();
+      run();
+    }, { passive: false });
+    el.addEventListener("mousedown", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (Date.now() - lastTouchAt < 500)
+        return;
+      run();
+    });
+  };
+  for (const spec of parseMenuConfig(settings.contextMenu || DEFAULT_CONTEXT_MENU)) {
+    if (spec.kind === "sep") {
+      pop.createDiv({ cls: "vt-pop-sep" });
+      continue;
+    }
+    if (spec.kind === "group") {
+      const acts = spec.ids.map((id) => VT_MENU_ACTIONS[id]).filter((a) => !!a);
+      if (!acts.length)
+        continue;
+      const row2 = pop.createDiv({ cls: "vt-pop-group" });
+      acts.forEach((act2, idx) => {
+        if (idx > 0)
+          row2.createSpan({ cls: "vt-menu-icon-sep" });
+        const btn = row2.createSpan({
+          cls: "vt-menu-icon vt-pop-icon" + (act2.checked?.(ctx) ? " is-checked" : ""),
+          attr: { "aria-label": t(act2.zh, act2.en) }
+        });
+        (0, import_obsidian5.setIcon)(btn, act2.icon || "circle");
+        bindItemPress(btn, () => act2.exec(ctx));
+      });
+      continue;
+    }
+    if (spec.id.startsWith("cmd:")) {
+      const cmd = obsidianCommand(spec.id.slice(4));
+      if (!cmd)
+        continue;
+      const row2 = pop.createDiv({ cls: "vt-pop-item" });
+      const ic2 = row2.createSpan({ cls: "vt-pop-item-icon" });
+      (0, import_obsidian5.setIcon)(ic2, spec.icon || "lucide-terminal");
+      row2.createSpan({ cls: "vt-pop-item-label", text: cmd.name });
+      bindItemPress(row2, () => cmd.run());
+      continue;
+    }
+    const act = VT_MENU_ACTIONS[spec.id];
+    if (!act)
+      continue;
+    const row = pop.createDiv({ cls: "vt-pop-item" + (act.checked?.(ctx) ? " is-checked" : "") });
+    const ic = row.createSpan({ cls: "vt-pop-item-icon" });
+    (0, import_obsidian5.setIcon)(ic, spec.icon || act.icon);
+    row.createSpan({ cls: "vt-pop-item-label", text: t(act.zh, act.en) });
+    bindItemPress(row, () => act.exec(ctx));
+  }
+  const place = () => {
+    const maxViewportH = Math.max(120, window.innerHeight - 24);
+    const compactPhone = isCompactPhoneScreen({
+      isPhone: import_obsidian5.Platform.isPhone,
+      isTablet: import_obsidian5.Platform.isTablet,
+      viewportW: window.innerWidth,
+      viewportH: window.innerHeight
+    });
+    if (compactPhone) {
+      const rows = Array.from(pop.querySelectorAll(".vt-pop-group, .vt-pop-item"));
+      const popRect = pop.getBoundingClientRect();
+      const cs = window.getComputedStyle(pop);
+      const padBottom = parseFloat(cs.paddingBottom) || 4;
+      const maxH = computeFirstRowsMaxHeight({
+        rowBottoms: rows.map((row) => row.getBoundingClientRect().bottom),
+        containerTop: popRect.top,
+        padBottom,
+        maxViewportHeight: maxViewportH,
+        count: 2
+      });
+      pop.style.maxHeight = `${maxH}px`;
+      pop.classList.add("vt-pop-scrollable");
+    } else {
+      pop.style.maxHeight = `${maxViewportH}px`;
+      pop.classList.remove("vt-pop-scrollable");
+    }
+    const pos = computePopoverMenuPos({
+      anchorRect,
+      menuW: pop.offsetWidth || 184,
+      menuH: Math.min(pop.offsetHeight || 220, maxViewportH),
+      viewportW: window.innerWidth,
+      viewportH: window.innerHeight,
+      preferBelow: true,
+      margin: 8,
+      gap: 12
+    });
+    pop.style.left = `${pos.left}px`;
+    pop.style.top = `${pos.top}px`;
+  };
+  pop.setCssProps({ visibility: "hidden" });
+  void pop.offsetWidth;
+  place();
+  pop.setCssProps({ visibility: "visible" });
+  const onOutside = (ev) => {
+    const target = ev.target;
+    if (target && pop.contains(target))
+      return;
+    closeCompactCellMenu(false);
+    opts?.onDismiss?.();
+  };
+  const onKey = (ev) => {
+    if (ev.key === "Escape") {
+      closeCompactCellMenu(false);
+      opts?.onDismiss?.();
+    }
+  };
+  const onScrollOrResize = (ev) => {
+    if (ev.type === "scroll" && ev.target instanceof Node && pop.contains(ev.target))
+      return;
+    closeCompactCellMenu(false);
+    opts?.onDismiss?.();
+  };
+  const attachTimer = window.setTimeout(() => {
+    document.addEventListener("pointerdown", onOutside, true);
+  }, 0);
+  document.addEventListener("keydown", onKey, true);
+  window.addEventListener("resize", onScrollOrResize);
+  document.addEventListener("scroll", onScrollOrResize, true);
+  activeCompactMenu = {
+    el: pop,
+    autoOpened: !!opts?.autoOpened,
+    rangeKey: opts?.rangeKey ?? null,
+    cleanup: () => {
+      window.clearTimeout(attachTimer);
+      document.removeEventListener("pointerdown", onOutside, true);
+      document.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("resize", onScrollOrResize);
+      document.removeEventListener("scroll", onScrollOrResize, true);
+    }
+  };
+}
+function showCellMenu(e, data, r, c, toolbar, flushCell, onCommit, setMode, sel, settings, obsidianCommand, textSel, td, onPickColor, opts) {
   const grid = data.rows;
   const apply = (fn, shift) => {
     flushCell();
@@ -10773,13 +11379,29 @@ function showCellMenu(e, data, r, c, toolbar, flushCell, onCommit, setMode, sel,
     const cd = grid[r]?.[c];
     if (!cd || !textSel)
       return;
+    if (opts?.applyInPlace && td && td.isConnected && isWysiwyg(td)) {
+      opts.projectCell?.();
+      const res2 = fn(cd.t ?? "");
+      if (!res2 || res2.next === cd.t)
+        return;
+      cd.t = res2.next;
+      opts.applyInPlace(r, c, res2.next, res2.caret, res2.sel);
+      return;
+    }
     const res = fn(cd.t ?? "");
     if (!res || res.next === cd.t)
       return;
     cd.t = res.next;
+    if (opts?.applyInPlace && td && td.isConnected) {
+      opts.applyInPlace(r, c, res.next, res.caret, res.sel);
+      return;
+    }
     if (td && isWysiwyg(td)) {
       resyncCellFromSource(td, res.next);
-      placeCaretAtSourceOffset(td, Math.min(res.caret, res.next.length));
+      if (res.sel)
+        setRangeAtSourceOffsets(td, res.sel.a, res.sel.b);
+      else
+        placeCaretAtSourceOffset(td, Math.min(res.caret, res.next.length));
       flushCell();
     }
     onCommit();
@@ -10787,6 +11409,15 @@ function showCellMenu(e, data, r, c, toolbar, flushCell, onCommit, setMode, sel,
   const focusR = () => document.activeElement != null && document.activeElement.instanceOf(HTMLElement) ? parseInt(document.activeElement.dataset.vtR ?? "-1", 10) : -1;
   const focusC = () => document.activeElement != null && document.activeElement.instanceOf(HTMLElement) ? parseInt(document.activeElement.dataset.vtC ?? "-1", 10) : -1;
   const ctx = { r, c, grid, data, apply, sel, setMode, focusR, focusC, textSel, td, onPickColor, applyFragment };
+  if (opts?.useCompactPopover || !e) {
+    const anchor = opts?.anchorRect ?? (e ? { left: e.clientX, top: e.clientY, right: e.clientX, bottom: e.clientY } : { left: 24, top: 80, right: 24, bottom: 80 });
+    showCompactCellMenu(settings, ctx, obsidianCommand, anchor, {
+      autoOpened: opts?.autoOpened,
+      rangeKey: opts?.rangeKey,
+      onDismiss: opts?.onDismiss
+    });
+    return;
+  }
   buildCellMenu(settings, ctx, obsidianCommand).showAtMouseEvent(e);
 }
 function isWikiLinkInsideBackticks(text, matchIndex) {
@@ -11330,7 +11961,7 @@ function restyleRange(src0, a0, b0, fmt, mode, value = "") {
 }
 
 // src/bar.ts
-var import_obsidian5 = require("obsidian");
+var import_obsidian6 = require("obsidian");
 var Toolbar = class {
   constructor() {
     this.cell = null;
@@ -11362,6 +11993,10 @@ var Toolbar = class {
      *  （松手 / 弹出条关闭）。没有这两个通道时滑条只预览不落盘 */
     this.queueInput = null;
     this.flushInput = null;
+    /** 仅把当前编辑格 DOM 投影进内存 grid（不触发 flushCell 的 replaceRange 整表重建） */
+    this.projectCell = null;
+    /** 最近一次由 touchstart 触发按钮动作的时间戳（防止随后合成的 mousedown 二次切换格式） */
+    this.lastTouchActAt = 0;
     /** 弹出条因点击工具条自身（别的按钮 / 触发按钮）而关闭后，把焦点交还它引用的格子 */
     this.refocusCell = null;
     /** 触发按钮刚把弹出条点关：紧随其后的 mousedown 不得再把它点开（pointerdown 先于 mousedown 收条） */
@@ -11412,7 +12047,7 @@ var Toolbar = class {
     window.addEventListener("resize", this.onWinResize);
     document.addEventListener("pointerdown", this.onOutsidePointerDown, true);
   }
-  /** 所有工具条按钮 mousedown 统一调用：焦点还没离开 td 时保存文字选区 */
+  /** 所有工具条按钮按下时统一调用：焦点还没离开 td 时保存文字选区 */
   captureTextSel() {
     this.savedTextSel = null;
     if (this.cell && isWysiwyg(this.cell)) {
@@ -11428,7 +12063,37 @@ var Toolbar = class {
     document.body.dataset.vtBarClick = "1";
     window.setTimeout(() => {
       delete document.body.dataset.vtBarClick;
-    }, 200);
+    }, 250);
+  }
+  /** 绑定工具条按钮：移动端在 touchstart 就 preventDefault 并同步执行，避免 Android WebView
+   *  在合成 mousedown 之前先 blur 单元格/清选区；桌面端仍走 mousedown。 */
+  bindBarBtn(btn, onPress, captureSel = true) {
+    const run = () => {
+      if (captureSel)
+        this.captureTextSel();
+      else {
+        document.body.dataset.vtBarClick = "1";
+        window.setTimeout(() => {
+          delete document.body.dataset.vtBarClick;
+        }, 250);
+      }
+      onPress();
+    };
+    btn.addEventListener("touchstart", (e) => {
+      e.preventDefault();
+      this.lastTouchActAt = Date.now();
+      run();
+    }, { passive: false });
+    btn.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      if (Date.now() - this.lastTouchActAt < 500)
+        return;
+      run();
+    });
+  }
+  /** 是否可走原地更新通道（只重投本格 DOM + 标记 pendingDirty 延迟落盘，不触发整表重建） */
+  canEditInPlace() {
+    return !!(this.queueInput && this.cell && this.cell.isConnected && isWysiwyg(this.cell));
   }
   /** 浮窗当前引用的格（render.ts 判定"焦点在本表浮窗的弹出条上"时用） */
   get cellEl() {
@@ -11488,44 +12153,20 @@ var Toolbar = class {
     for (const [label, hint, tag] of fmtDefs) {
       const btn = row1.createEl("button", { cls: "vt-bar-btn", text: label });
       btn.title = hint;
-      btn.addEventListener("mousedown", (e) => {
-        e.preventDefault();
-        this.captureTextSel();
-        this.wrap(tag);
-        window.setTimeout(() => {
-          delete document.body.dataset.vtBarClick;
-        }, 200);
-      });
+      this.bindBarBtn(btn, () => this.wrap(tag));
     }
     const cBtn = row1.createEl("button", { cls: "vt-bar-btn vt-bar-color-btn", text: "C" });
     cBtn.dataset.vtTrigger = "color";
     cBtn.title = t("\u6587\u5B57\u989C\u8272", "Text color");
-    cBtn.addEventListener("mousedown", (e) => {
-      e.preventDefault();
-      this.captureTextSel();
-      this.toggleColorStrip(cBtn);
-      window.setTimeout(() => {
-        delete document.body.dataset.vtBarClick;
-      }, 200);
-    });
+    this.bindBarBtn(cBtn, () => this.toggleColorStrip(cBtn));
     const aBtn = row1.createEl("button", { cls: "vt-bar-btn vt-bar-size-btn", text: "A" });
     aBtn.dataset.vtTrigger = "size";
     aBtn.title = t("\u6587\u5B57\u5927\u5C0F", "Text size");
-    aBtn.addEventListener("mousedown", (e) => {
-      e.preventDefault();
-      this.captureTextSel();
-      this.toggleSizeStrip(aBtn);
-      window.setTimeout(() => {
-        delete document.body.dataset.vtBarClick;
-      }, 200);
-    });
+    this.bindBarBtn(aBtn, () => this.toggleSizeStrip(aBtn));
     row1.createSpan({ cls: "vt-bar-sep" });
     const splitBtn = row1.createEl("button", { cls: "vt-bar-btn", text: t("\u62C6", "SP") });
     splitBtn.title = t("\u62C6\u5206\u5355\u5143\u683C", "Split cell");
-    splitBtn.addEventListener("mousedown", (e) => {
-      e.preventDefault();
-      this.structOp("split", splitCell);
-    });
+    this.bindBarBtn(splitBtn, () => this.structOp("split", splitCell), false);
     const mergeDefs = [
       [t("\u5408\u2193", "M\u2193"), t("\u5411\u4E0B\u5408\u5E76\u5355\u5143\u683C", "Merge down"), mergeDown],
       [t("\u5408\u2192", "M\u2192"), t("\u5411\u53F3\u5408\u5E76\u5355\u5143\u683C", "Merge right"), mergeRight]
@@ -11533,10 +12174,7 @@ var Toolbar = class {
     for (const [label, hint, fn] of mergeDefs) {
       const btn = row1.createEl("button", { cls: "vt-bar-btn", text: label });
       btn.title = hint;
-      btn.addEventListener("mousedown", (e) => {
-        e.preventDefault();
-        this.structOp("merge", fn);
-      });
+      this.bindBarBtn(btn, () => this.structOp("merge", fn), false);
     }
     const row2 = this.el.createDiv({ cls: "vt-bar-row" });
     const opDefs = [
@@ -11548,38 +12186,25 @@ var Toolbar = class {
     for (const [label, kind, hint, fn] of opDefs) {
       const btn = row2.createEl("button", { cls: "vt-bar-btn", text: label });
       btn.title = hint;
-      btn.addEventListener("mousedown", (e) => {
-        e.preventDefault();
-        this.structOp(kind, fn);
-      });
+      this.bindBarBtn(btn, () => this.structOp(kind, fn), false);
     }
     row2.createSpan({ cls: "vt-bar-sep" });
     const mdBtn = row2.createEl("button", { cls: "vt-bar-btn", text: "MD" });
     mdBtn.title = t("\u8F6C\u6362\u4E3A markdown \u8868\u683C", "Convert to Markdown table");
-    mdBtn.addEventListener("mousedown", (e) => {
-      e.preventDefault();
+    this.bindBarBtn(mdBtn, () => {
       const convert = this.onConvertToMd;
-      document.body.dataset.vtBarClick = "1";
       this.hide();
       if (convert)
         convert();
-      window.setTimeout(() => {
-        delete document.body.dataset.vtBarClick;
-      }, 200);
-    });
+    }, false);
     const htmlBtn = row2.createEl("button", { cls: "vt-bar-btn", text: "H5" });
     htmlBtn.title = t("\u8F6C\u6362\u4E3A HTML \u8868\u683C", "Convert to HTML table");
-    htmlBtn.addEventListener("mousedown", (e) => {
-      e.preventDefault();
+    this.bindBarBtn(htmlBtn, () => {
       const convert = this.onConvertToHtml;
-      document.body.dataset.vtBarClick = "1";
       this.hide();
       if (convert)
         convert();
-      window.setTimeout(() => {
-        delete document.body.dataset.vtBarClick;
-      }, 200);
-    });
+    }, false);
   }
   /* ===== 任务10：C（颜色）/ A（字号）弹出条 ===== */
   closePopups(options) {
@@ -11625,6 +12250,11 @@ var Toolbar = class {
       const sw = strip.createDiv({ cls: "vt-c-swatch" });
       sw.style.background = color;
       sw.title = color;
+      sw.addEventListener("touchstart", (e) => {
+        e.preventDefault();
+        this.applyTextColor(color);
+        this.closePopups();
+      }, { passive: false });
       sw.addEventListener("mousedown", (e) => {
         e.preventDefault();
         this.applyTextColor(color);
@@ -11636,6 +12266,13 @@ var Toolbar = class {
     input.placeholder = "#Rrggbb";
     const dot = strip.createDiv({ cls: "vt-c-dot" });
     dot.title = t("\u5E94\u7528\u989C\u8272", "Apply color");
+    dot.addEventListener("touchstart", (e) => {
+      e.preventDefault();
+      const v = input.value.trim();
+      if (v && CSS.supports("color", v))
+        this.applyTextColor(v);
+      this.closePopups();
+    }, { passive: false });
     dot.addEventListener("mousedown", (e) => {
       e.preventDefault();
       const v = input.value.trim();
@@ -11706,6 +12343,12 @@ var Toolbar = class {
   }
   /** 应用文字颜色：仅覆盖原有 <span style="color:..."> 包裹，不动其它样式块 */
   applyTextColor(color) {
+    if (this.canEditInPlace()) {
+      this.projectCell?.();
+      if (this.applyInline("color", color, "preview"))
+        this.queueInput?.();
+      return;
+    }
     this.applyInline("color", color);
   }
   /** 应用字号：每个刻度都从首次记下的原始基准（源码 + 选区）重算，不在上一次结果上叠加。
@@ -11855,15 +12498,8 @@ var Toolbar = class {
       if (act.trigger)
         btn.dataset.vtTrigger = act.trigger;
       if (act.icon)
-        (0, import_obsidian5.setIcon)(btn, act.icon);
-      btn.addEventListener("mousedown", (e) => {
-        e.preventDefault();
-        this.captureTextSel();
-        act.run();
-        window.setTimeout(() => {
-          delete document.body.dataset.vtBarClick;
-        }, 200);
-      });
+        (0, import_obsidian6.setIcon)(btn, act.icon);
+      this.bindBarBtn(btn, () => act.run());
     }
   }
   /** 执行结构操作：有选区 → 按选区批量执行；无选区 → 单格（原有行为 + 光标位置保持）。
@@ -11932,8 +12568,12 @@ var Toolbar = class {
       return;
     }
     const td = this.cell;
-    if (td && isWysiwyg(td) && this.data && this.onCommit) {
-      this.flushCell?.();
+    if (td && isWysiwyg(td) && this.data) {
+      const inPlace = this.canEditInPlace();
+      if (inPlace)
+        this.projectCell?.();
+      else
+        this.flushCell?.();
       const sr = this.currentTextSel();
       const cd = this.data.rows[this.cellR]?.[this.cellC];
       if (sr && cd && sr.b > sr.a && sr.a >= 0 && sr.b <= cd.t.length) {
@@ -11941,11 +12581,30 @@ var Toolbar = class {
         const wrapped = toggleWrapTag(frag, tag);
         if (wrapped !== frag) {
           cd.t = cd.t.slice(0, sr.a) + wrapped + cd.t.slice(sr.b);
+          const keep = { a: sr.a, b: sr.a + wrapped.length };
+          this.syncCell?.(this.cellR, this.cellC, keep);
+          this.savedTextSel = keep;
+          setRangeAtSourceOffsets(td, keep.a, keep.b);
+          if (inPlace) {
+            this.queueInput?.();
+          } else {
+            this.flushCell?.();
+            this.onCommit?.(serialize(this.data));
+          }
+        }
+        return;
+      }
+      if (inPlace && cd) {
+        const src = cd.t;
+        const caretOff = caretSourceOffset(td);
+        const next = toggleWrapTag(src, tag);
+        if (next !== src) {
+          cd.t = next;
           this.syncCell?.(this.cellR, this.cellC);
-          placeCaretAtSourceOffset(td, sr.a + wrapped.length);
-          this.flushCell?.();
-          const commit = this.onCommit;
-          commit(serialize(this.data));
+          if (caretOff != null) {
+            placeCaretAtSourceOffset(td, sourceOffsetAtText(next, textIndexAt(src, caretOff)));
+          }
+          this.queueInput?.();
         }
         return;
       }
@@ -11961,9 +12620,13 @@ var Toolbar = class {
    *  取消时跨界包裹在选区边界处分段：`<b>bold</b>` 选 ol → `<b>b</b>ol<b>d</b>`。
    *  处理后文字选区原样保留，再点一次同一个键就是反向切换。 */
   toggleTag(tag) {
-    if (!this.data || !this.onCommit)
+    if (!this.data)
       return;
-    this.flushCell?.();
+    const inPlace = this.canEditInPlace();
+    if (inPlace)
+      this.projectCell?.();
+    else
+      this.flushCell?.();
     const td = this.cell;
     const cd = this.data.rows[this.cellR]?.[this.cellC];
     if (!cd)
@@ -11978,18 +12641,22 @@ var Toolbar = class {
       return;
     const caretOff = !sel && td && isWysiwyg(td) ? caretSourceOffset(td) : null;
     this.settleRestyle(res, sel, caretOff, cd.t);
+    if (inPlace) {
+      this.queueInput?.();
+      return;
+    }
     this.flushCell?.();
-    this.onCommit(serialize(this.data));
+    this.onCommit?.(serialize(this.data));
   }
   selActive() {
     return !!this.selOps && this.selOps.rects.length > 0;
   }
   /* ===== 显示/隐藏/定位 ===== */
   show(cell2, data, r, c, onCommit, flushCell, onConvertToMd, onConvertToHtml, selOps = null, syncCell = () => {
-  }, queueInput = null, flushInput = null, refocusCell = null) {
+  }, queueInput = null, flushInput = null, refocusCell = null, projectCell = null) {
     if (this.cell !== cell2)
       this.closePopups();
-    this.attach(cell2, data, r, c, onCommit, flushCell, onConvertToMd, onConvertToHtml, selOps, syncCell, queueInput, flushInput, refocusCell);
+    this.attach(cell2, data, r, c, onCommit, flushCell, onConvertToMd, onConvertToHtml, selOps, syncCell, queueInput, flushInput, refocusCell, projectCell);
     this.savedTextSel = null;
     this.present();
   }
@@ -11997,20 +12664,20 @@ var Toolbar = class {
    *  走 show：show 会因"引用格换了"收掉弹出条、清掉保存的选区，正在滑的会话就断了。这里原样
    *  保留弹出条 / 保存的选区 / 拖动基准，只把引用格与回调换成新实例的；弹出条已不在时等同 show */
   rebind(cell2, data, r, c, onCommit, flushCell, onConvertToMd, onConvertToHtml, selOps = null, syncCell = () => {
-  }, queueInput = null, flushInput = null, refocusCell = null) {
+  }, queueInput = null, flushInput = null, refocusCell = null, projectCell = null) {
     const keep = this.popupOpen && this.cellR === r && this.cellC === c;
     if (!keep) {
-      this.show(cell2, data, r, c, onCommit, flushCell, onConvertToMd, onConvertToHtml, selOps, syncCell, queueInput, flushInput, refocusCell);
+      this.show(cell2, data, r, c, onCommit, flushCell, onConvertToMd, onConvertToHtml, selOps, syncCell, queueInput, flushInput, refocusCell, projectCell);
       return;
     }
-    this.attach(cell2, data, r, c, onCommit, flushCell, onConvertToMd, onConvertToHtml, selOps, syncCell, queueInput, flushInput, refocusCell);
+    this.attach(cell2, data, r, c, onCommit, flushCell, onConvertToMd, onConvertToHtml, selOps, syncCell, queueInput, flushInput, refocusCell, projectCell);
     if (this.el.style.display === "none")
       this.present();
     else
       this.scheduleRepositionRetries();
   }
   /** 把浮窗接到某一格上（引用 + 回调），不碰显示状态、弹出条与保存的选区 */
-  attach(cell2, data, r, c, onCommit, flushCell, onConvertToMd, onConvertToHtml, selOps, syncCell, queueInput, flushInput, refocusCell) {
+  attach(cell2, data, r, c, onCommit, flushCell, onConvertToMd, onConvertToHtml, selOps, syncCell, queueInput, flushInput, refocusCell, projectCell) {
     this.cell = cell2;
     this.data = data;
     this.cellR = r;
@@ -12024,6 +12691,7 @@ var Toolbar = class {
     this.queueInput = queueInput;
     this.flushInput = flushInput;
     this.refocusCell = refocusCell;
+    this.projectCell = projectCell;
   }
   /** 浮窗上屏（含首次出现的入场动画与随后的位置重算） */
   present() {
@@ -12085,6 +12753,7 @@ var Toolbar = class {
     this.queueInput = null;
     this.flushInput = null;
     this.refocusCell = null;
+    this.projectCell = null;
     if (this.animatedTimer !== null)
       window.clearTimeout(this.animatedTimer);
     this.animatedTimer = window.setTimeout(() => {
@@ -12656,9 +13325,16 @@ var WECHAT_QR_BASE64 = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEAYABgAAD/2wCEA
 
 // src/main.ts
 var LANG = "vtable";
+function resolveEffectiveToolbarMode(opts) {
+  if (opts.isDesktop)
+    return opts.enableDesktopToolbar ? opts.desktopToolbarStyle : "off";
+  return opts.enableMobileToolbar ? opts.mobileToolbarStyle : "off";
+}
 var DEFAULT_SETTINGS = {
-  enableDesktopToolbar: true,
-  enableMobileToolbar: true,
+  enableDesktopToolbar: false,
+  desktopToolbarStyle: "floating",
+  enableMobileToolbar: false,
+  mobileToolbarStyle: "floating",
   enableModeSwitcher: true,
   tableRadius: 0,
   headerStyle: "none",
@@ -12684,7 +13360,6 @@ var DEFAULT_SETTINGS = {
   enablePlusDragExpand: true,
   hideToolbarWhenRightMenuOpen: false,
   enableMobileFillHandle: true,
-  useBottomBar: false,
   noColorFontWrapper: true
 };
 var LEGACY_DEFAULT_CONTEXT_MENU = [
@@ -12707,7 +13382,7 @@ function isLegacyDefaultMenu(src) {
   const key = menuActionKey(src);
   return key === menuActionKey(LEGACY_DEFAULT_CONTEXT_MENU) || key === menuActionKey(LEGACY_DEFAULT_CONTEXT_MENU + "\nvt.paste");
 }
-var VtPlugin = class extends import_obsidian6.Plugin {
+var VtPlugin = class extends import_obsidian7.Plugin {
   constructor() {
     super(...arguments);
     /** 阅读模式写回定位缓存：渲染完成后 getSectionInfo 可用性最高，缓存行号供后续写回兜底
@@ -12726,7 +13401,7 @@ var VtPlugin = class extends import_obsidian6.Plugin {
       if (folder)
         templateFolder = folder;
     }
-    if (vault.getAbstractFileByPath((0, import_obsidian6.normalizePath)(templateFolder)) == null) {
+    if (vault.getAbstractFileByPath((0, import_obsidian7.normalizePath)(templateFolder)) == null) {
       try {
         await vault.createFolder(templateFolder);
       } catch (err) {
@@ -12763,7 +13438,7 @@ var VtPlugin = class extends import_obsidian6.Plugin {
     ];
     for (const tpl of templates) {
       const filePath = `${templateFolder}/${tpl.name}`;
-      if (vault.getAbstractFileByPath((0, import_obsidian6.normalizePath)(filePath)) == null) {
+      if (vault.getAbstractFileByPath((0, import_obsidian7.normalizePath)(filePath)) == null) {
         try {
           await vault.create(filePath, tpl.content);
         } catch (err) {
@@ -12772,7 +13447,7 @@ var VtPlugin = class extends import_obsidian6.Plugin {
         }
       }
     }
-    new import_obsidian6.Notice(lang2 === "zh" ? `\u5DF2\u5C06\u4E2D\u6587\u56FE\u8868\u6A21\u677F\u6DFB\u52A0\u81F3\u6A21\u677F\u6587\u4EF6\u5939\u300C${templateFolder}\u300D` : `English chart templates added to the templates folder "${templateFolder}"`);
+    new import_obsidian7.Notice(lang2 === "zh" ? `\u5DF2\u5C06\u4E2D\u6587\u56FE\u8868\u6A21\u677F\u6DFB\u52A0\u81F3\u6A21\u677F\u6587\u4EF6\u5939\u300C${templateFolder}\u300D` : `English chart templates added to the templates folder "${templateFolder}"`);
   }
   /** 官方"加载失败"提示不带技术细节：onload 全量捕获，错误消息直达 Notice 供真机定位 */
   async onload() {
@@ -12782,7 +13457,7 @@ var VtPlugin = class extends import_obsidian6.Plugin {
       const msg = e instanceof Error ? e.message : String(e);
       const first = e instanceof Error && e.stack ? (e.stack.split("\n")[1] || "").trim() : "";
       console.error("[Vtable] onload \u5931\u8D25\uFF1A", e);
-      new import_obsidian6.Notice(`Vtable \u52A0\u8F7D\u5931\u8D25\uFF1A${msg}
+      new import_obsidian7.Notice(`Vtable \u52A0\u8F7D\u5931\u8D25\uFF1A${msg}
 ${first}`, 0);
       throw e;
     }
@@ -12790,8 +13465,15 @@ ${first}`, 0);
   async onloadInner() {
     const savedSettings = await this.loadData();
     this.settings = Object.assign({}, DEFAULT_SETTINGS, savedSettings);
+    if (savedSettings?.useBottomBar !== void 0) {
+      const legacyStyle = savedSettings.useBottomBar ? "bottom" : "floating";
+      if (savedSettings.desktopToolbarStyle === void 0)
+        this.settings.desktopToolbarStyle = legacyStyle;
+      if (savedSettings.mobileToolbarStyle === void 0)
+        this.settings.mobileToolbarStyle = legacyStyle;
+    }
     if (!savedSettings || savedSettings.uiLang === void 0) {
-      this.settings.uiLang = import_obsidian6.moment.locale().startsWith("zh") ? "zh" : "en";
+      this.settings.uiLang = import_obsidian7.moment.locale().startsWith("zh") ? "zh" : "en";
     }
     if (isLegacyDefaultMenu(this.settings.contextMenu)) {
       this.settings.contextMenu = DEFAULT_CONTEXT_MENU;
@@ -12830,14 +13512,23 @@ ${first}`, 0);
       callback: () => {
         const ed = this.activeEditor();
         if (!ed) {
-          new import_obsidian6.Notice(t("\u5F53\u524D\u6CA1\u6709\u53EF\u7528\u7684\u7F16\u8F91\u5668", "No active editor"));
+          new import_obsidian7.Notice(t("\u5F53\u524D\u6CA1\u6709\u53EF\u7528\u7684\u7F16\u8F91\u5668", "No active editor"));
           return;
         }
         this.deleteCurrentVtable(ed);
       }
     });
     this.toolbar = new Toolbar();
-    this.toolbar.rebuild({ bottomBar: this.settings.useBottomBar, noWrapper: this.settings.noColorFontWrapper });
+    const initMode = resolveEffectiveToolbarMode({
+      isDesktop: import_obsidian7.Platform.isDesktop,
+      enableDesktopToolbar: this.settings.enableDesktopToolbar,
+      desktopToolbarStyle: this.settings.desktopToolbarStyle,
+      enableMobileToolbar: this.settings.enableMobileToolbar,
+      mobileToolbarStyle: this.settings.mobileToolbarStyle
+    });
+    this.toolbar.rebuild({ bottomBar: initMode === "bottom", noWrapper: this.settings.noColorFontWrapper });
+    if (initMode === "off")
+      this.toolbar.hide();
     this.toolbar.setDefaultSizes(
       Math.max(8, Math.round(this.settings.defaultColWidth || 120)),
       Math.max(12, Math.round(this.settings.defaultRowHeight || 28))
@@ -12874,6 +13565,16 @@ ${first}`, 0);
       this.toolbar.hideIfStale();
     });
     this.registerMarkdownCodeBlockProcessor(LANG, (source, el, ctx) => {
+      const cacheSectionInfo = () => {
+        const info = ctx.getSectionInfo(el);
+        if (info)
+          this.sectionInfoCache.set(el, { lineStart: info.lineStart, lineEnd: info.lineEnd });
+      };
+      cacheSectionInfo();
+      window.requestAnimationFrame(() => {
+        if (el.isConnected)
+          cacheSectionInfo();
+      });
       renderBlock(
         source,
         el,
@@ -12902,7 +13603,7 @@ ${first}`, 0);
         (elHost) => {
           const ed = this.activeEditor();
           if (!ed) {
-            new import_obsidian6.Notice(t("\u5F53\u524D\u6CA1\u6709\u53EF\u7528\u7684\u7F16\u8F91\u5668", "No active editor"));
+            new import_obsidian7.Notice(t("\u5F53\u524D\u6CA1\u6709\u53EF\u7528\u7684\u7F16\u8F91\u5668", "No active editor"));
             return;
           }
           let anchor = -1;
@@ -12918,7 +13619,7 @@ ${first}`, 0);
           if (anchor >= 0) {
             ed.setCursor({ line: anchor + 1, ch: 0 });
           } else if (!findVtableBlock(ed)) {
-            new import_obsidian6.Notice(t("\u672A\u627E\u5230\u53EF\u8F6C\u6362\u7684\u56FE\u8868 vtable \u6A21\u677F", "No chart vtable template found"));
+            new import_obsidian7.Notice(t("\u672A\u627E\u5230\u53EF\u8F6C\u6362\u7684\u56FE\u8868 vtable \u6A21\u677F", "No chart vtable template found"));
             return;
           }
           this.vtableToChart(ed);
@@ -12995,7 +13696,7 @@ ${first}`, 0);
         callback: () => {
           const ctrl = getActiveTableController();
           if (!ctrl) {
-            new import_obsidian6.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
+            new import_obsidian7.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
             return;
           }
           ctrl.moveCell(dr, dc);
@@ -13016,7 +13717,7 @@ ${first}`, 0);
         callback: () => {
           const ctrl = getActiveTableController();
           if (!ctrl) {
-            new import_obsidian6.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
+            new import_obsidian7.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
             return;
           }
           ctrl.setMode(mode);
@@ -13047,11 +13748,11 @@ ${first}`, 0);
         callback: () => {
           const ctrl = getActiveTableController();
           if (!ctrl) {
-            new import_obsidian6.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
+            new import_obsidian7.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
             return;
           }
           if (!ctrl[method]()) {
-            new import_obsidian6.Notice(t("\u8BF7\u5148\u5207\u6362\u5230 RC \u6A21\u5F0F", "Switch to RC mode first"));
+            new import_obsidian7.Notice(t("\u8BF7\u5148\u5207\u6362\u5230 RC \u6A21\u5F0F", "Switch to RC mode first"));
           }
         }
       });
@@ -13066,11 +13767,11 @@ ${first}`, 0);
       callback: () => {
         const ctrl = getActiveTableController();
         if (!ctrl) {
-          new import_obsidian6.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first"));
+          new import_obsidian7.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first"));
           return;
         }
         const removed = ctrl.toggleStyleAll();
-        new import_obsidian6.Notice(removed ? t("\u5DF2\u53D6\u6D88\u672C\u8868\u5168\u90E8\u6837\u5F0F", "All styles removed for this table") : t("\u672C\u8868\u6CA1\u6709\u53EF\u5220\u9664\u7684\u6837\u5F0F", "No styles to remove on this table"));
+        new import_obsidian7.Notice(removed ? t("\u5DF2\u53D6\u6D88\u672C\u8868\u5168\u90E8\u6837\u5F0F", "All styles removed for this table") : t("\u672C\u8868\u6CA1\u6709\u53EF\u5220\u9664\u7684\u6837\u5F0F", "No styles to remove on this table"));
       }
     });
     this.addCommand({
@@ -13079,15 +13780,15 @@ ${first}`, 0);
       callback: () => {
         const ctrl = getActiveTableController();
         if (!ctrl) {
-          new import_obsidian6.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first"));
+          new import_obsidian7.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first"));
           return;
         }
         if (this.settings.headerStyle === "none") {
-          new import_obsidian6.Notice(t("\u672A\u542F\u7528\u8868\u5934\u5E95\u8272\uFF1A\u8BF7\u5148\u5728\u8BBE\u7F6E\u4E2D\u5C06\u300C\u8868\u5934\u5E95\u8272\u300D\u8BBE\u4E3A\u4E3B\u9898\u8272\u6216\u81EA\u5B9A\u4E49\u8272", "Header background is off: set it to Theme color or Custom color in settings first"));
+          new import_obsidian7.Notice(t("\u672A\u542F\u7528\u8868\u5934\u5E95\u8272\uFF1A\u8BF7\u5148\u5728\u8BBE\u7F6E\u4E2D\u5C06\u300C\u8868\u5934\u5E95\u8272\u300D\u8BBE\u4E3A\u4E3B\u9898\u8272\u6216\u81EA\u5B9A\u4E49\u8272", "Header background is off: set it to Theme color or Custom color in settings first"));
           return;
         }
         const added = ctrl.addHeaderBg();
-        new import_obsidian6.Notice(added ? t("\u5DF2\u6DFB\u52A0\u8868\u5934\u5E95\u8272", "Header background added") : t("\u672C\u8868\u5DF2\u6709\u8868\u5934\u5E95\u8272", "Header background already on"));
+        new import_obsidian7.Notice(added ? t("\u5DF2\u6DFB\u52A0\u8868\u5934\u5E95\u8272", "Header background added") : t("\u672C\u8868\u5DF2\u6709\u8868\u5934\u5E95\u8272", "Header background already on"));
       }
     });
     this.addCommand({
@@ -13096,11 +13797,11 @@ ${first}`, 0);
       callback: () => {
         const ctrl = getActiveTableController();
         if (!ctrl) {
-          new import_obsidian6.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
+          new import_obsidian7.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
           return;
         }
         void ctrl.styleCall((options) => new Promise((resolve) => {
-          const menu = new import_obsidian6.Menu();
+          const menu = new import_obsidian7.Menu();
           for (const o of options) {
             menu.addItem((i) => {
               i.setTitle(o.checked ? `\u2713 ${o.name}` : o.name);
@@ -13120,11 +13821,11 @@ ${first}`, 0);
       callback: () => {
         const ctrl = getActiveTableController();
         if (!ctrl) {
-          new import_obsidian6.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
+          new import_obsidian7.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
           return;
         }
         const on = ctrl.toggleZebra();
-        new import_obsidian6.Notice(on ? t("\u5DF2\u5E94\u7528\u9694\u884C\u53D8\u8272", "Zebra stripes applied") : t("\u5DF2\u53D6\u6D88\u9694\u884C\u53D8\u8272", "Zebra stripes removed"));
+        new import_obsidian7.Notice(on ? t("\u5DF2\u5E94\u7528\u9694\u884C\u53D8\u8272", "Zebra stripes applied") : t("\u5DF2\u53D6\u6D88\u9694\u884C\u53D8\u8272", "Zebra stripes removed"));
       }
     });
     this.addCommand({
@@ -13133,7 +13834,7 @@ ${first}`, 0);
       callback: () => {
         const ctrl = getActiveTableController();
         if (!ctrl) {
-          new import_obsidian6.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
+          new import_obsidian7.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
           return;
         }
         ctrl.toggleDiag();
@@ -13158,7 +13859,7 @@ ${first}`, 0);
         callback: () => {
           const ctrl = getActiveTableController();
           if (!ctrl) {
-            new import_obsidian6.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
+            new import_obsidian7.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
             return;
           }
           if (mode === "t" || mode === "m" || mode === "b")
@@ -13174,7 +13875,7 @@ ${first}`, 0);
       callback: () => {
         const ctrl = getActiveTableController();
         if (!ctrl) {
-          new import_obsidian6.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
+          new import_obsidian7.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
           return;
         }
         ctrl.pickColor();
@@ -13186,7 +13887,7 @@ ${first}`, 0);
       callback: () => {
         const td = activeWysiwygTd();
         if (!td || !execCellCommand(td)) {
-          new import_obsidian6.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
+          new import_obsidian7.Notice(t("\u8BF7\u5148\u70B9\u51FB vtable \u8868\u683C\u4E2D\u7684\u4EFB\u610F\u5355\u5143\u683C\u8FDB\u5165\u7F16\u8F91\u72B6\u6001", "Click any cell in a vtable table first to enter edit mode"));
         }
       }
     });
@@ -13204,13 +13905,30 @@ ${first}`, 0);
     const cur = ed.getCursor();
     const end = { line: cur.line, ch: ed.getLine(cur.line).length };
     ed.replaceRange("\n" + block + "\n", end);
-    const view = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
+    const view = this.app.workspace.getActiveViewOfType(import_obsidian7.MarkdownView);
     const currentMode = view?.currentMode;
     if (currentMode?.sourceMode) {
       ed.setCursor({ line: cur.line + 2, ch: 0 });
     } else {
       requestInitialFocus(0, 0, source);
     }
+  }
+  /** 同步当前端生效的工具栏样式（浮窗 / 底部工具栏 / 关闭） */
+  syncToolbarStyle() {
+    if (!this.toolbar)
+      return;
+    const mode = resolveEffectiveToolbarMode({
+      isDesktop: import_obsidian7.Platform.isDesktop,
+      enableDesktopToolbar: this.settings.enableDesktopToolbar,
+      desktopToolbarStyle: this.settings.desktopToolbarStyle,
+      enableMobileToolbar: this.settings.enableMobileToolbar,
+      mobileToolbarStyle: this.settings.mobileToolbarStyle
+    });
+    if (mode === "off") {
+      this.toolbar.hide();
+      return;
+    }
+    this.toolbar.setBottomBar(mode === "bottom");
   }
   /** 任务6：右侧菜单（右边栏）打开时隐藏浮窗/底浮条，关闭后恢复 */
   syncRightSidebarToolbar() {
@@ -13229,13 +13947,13 @@ ${first}`, 0);
   }
   /** 获取当前活动编辑器（常驻命令用：拿不到时提示而非隐藏命令） */
   activeEditor() {
-    return this.app.workspace.activeEditor?.editor ?? this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView)?.editor ?? null;
+    return this.app.workspace.activeEditor?.editor ?? this.app.workspace.getActiveViewOfType(import_obsidian7.MarkdownView)?.editor ?? null;
   }
   /** 常驻命令统一入口：确保有活动编辑器再执行 */
   runWithEditor(fn) {
     const ed = this.activeEditor();
     if (!ed) {
-      new import_obsidian6.Notice(t("\u5F53\u524D\u6CA1\u6709\u53EF\u7528\u7684\u7F16\u8F91\u5668", "No active editor"));
+      new import_obsidian7.Notice(t("\u5F53\u524D\u6CA1\u6709\u53EF\u7528\u7684\u7F16\u8F91\u5668", "No active editor"));
       return;
     }
     fn(ed);
@@ -13245,7 +13963,7 @@ ${first}`, 0);
     const info = ctx.getSectionInfo(el);
     if (!info)
       return;
-    const view = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
+    const view = this.app.workspace.getActiveViewOfType(import_obsidian7.MarkdownView);
     if (!view)
       return;
     const editor = view.editor;
@@ -13311,7 +14029,7 @@ ${first}`, 0);
           return false;
         const el = this.locateTableEl(key, view, doc, fenceLine);
         if (!el) {
-          new import_obsidian6.Notice(t("Vtable\uFF1A\u65B9\u5411\u952E\u5DF2\u547D\u4E2D\u8868\u683C\uFF0C\u4F46\u672A\u5B9A\u4F4D\u5230\u6E32\u67D3\u5BB9\u5668\uFF08\u8BF7\u628A\u6B64\u63D0\u793A\u53CD\u9988\u7ED9\u5F00\u53D1\u8005\uFF09", "Vtable: arrow key matched a table but its container was not found (please report this to the developer)"));
+          new import_obsidian7.Notice(t("Vtable\uFF1A\u65B9\u5411\u952E\u5DF2\u547D\u4E2D\u8868\u683C\uFF0C\u4F46\u672A\u5B9A\u4F4D\u5230\u6E32\u67D3\u5BB9\u5668\uFF08\u8BF7\u628A\u6B64\u63D0\u793A\u53CD\u9988\u7ED9\u5F00\u53D1\u8005\uFF09", "Vtable: arrow key matched a table but its container was not found (please report this to the developer)"));
           return false;
         }
         if (target === "first") {
@@ -13362,7 +14080,7 @@ ${first}`, 0);
           return;
         if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey || e.isComposing)
           return;
-        const view = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
+        const view = this.app.workspace.getActiveViewOfType(import_obsidian7.MarkdownView);
         if (!view)
           return;
         const cm = view.editor.cm;
@@ -13437,7 +14155,7 @@ ${first}`, 0);
   }
   /** 删除光标上方紧邻的 vtable 代码块（光标需位于表格下方第一个空行） */
   deleteCurrentVtable(ed) {
-    const hint = () => new import_obsidian6.Notice(t("\u8BF7\u5C06\u5149\u6807\u653E\u5728\u8981\u5220\u9664\u7684 vtable \u8868\u683C\u4E0B\u65B9\u7D27\u90BB\u7684\u7A7A\u884C\u4E0A\u518D\u6267\u884C\u5220\u9664", "Put the cursor on the empty line right below the vtable block to delete it"));
+    const hint = () => new import_obsidian7.Notice(t("\u8BF7\u5C06\u5149\u6807\u653E\u5728\u8981\u5220\u9664\u7684 vtable \u8868\u683C\u4E0B\u65B9\u7D27\u90BB\u7684\u7A7A\u884C\u4E0A\u518D\u6267\u884C\u5220\u9664", "Put the cursor on the empty line right below the vtable block to delete it"));
     const cursor = ed.getCursor();
     const currentLine = cursor.line;
     if (ed.getLine(currentLine).trim() !== "") {
@@ -13465,7 +14183,7 @@ ${first}`, 0);
         break;
     }
     if (startLine === -1) {
-      new import_obsidian6.Notice(t("\u4E0A\u65B9\u672A\u627E\u5230 vtable \u4EE3\u7801\u5757", "No vtable code block found above"));
+      new import_obsidian7.Notice(t("\u4E0A\u65B9\u672A\u627E\u5230 vtable \u4EE3\u7801\u5757", "No vtable code block found above"));
       return;
     }
     ed.replaceRange("", { line: startLine, ch: 0 }, { line: endLine, ch: ed.getLine(endLine).length });
@@ -13542,18 +14260,18 @@ ${first}`, 0);
   vtableToChart(ed) {
     const range = findVtableBlock(ed);
     if (!range) {
-      new import_obsidian6.Notice(t("\u672A\u627E\u5230\u53EF\u8F6C\u6362\u7684\u56FE\u8868 vtable \u6A21\u677F", "No chart template found"));
+      new import_obsidian7.Notice(t("\u672A\u627E\u5230\u53EF\u8F6C\u6362\u7684\u56FE\u8868 vtable \u6A21\u677F", "No chart template found"));
       return;
     }
     const source = ed.getRange(range.contentFrom, range.contentTo);
     const grid = parseSource(source).rows;
     if (!detectChartType(grid)) {
-      new import_obsidian6.Notice(t("\u4E0D\u662F\u6709\u6548\u7684\u56FE\u8868\u6A21\u677F\uFF08\u8868\u5934\u5E94\u4E3A vbarchart / vpie / vline\uFF09", "Not a valid chart template (header must be vbarchart / vpie / vline)"));
+      new import_obsidian7.Notice(t("\u4E0D\u662F\u6709\u6548\u7684\u56FE\u8868\u6A21\u677F\uFF08\u8868\u5934\u5E94\u4E3A vbarchart / vpie / vline\uFF09", "Not a valid chart template (header must be vbarchart / vpie / vline)"));
       return;
     }
     const output = gridToChart(grid);
     if (!output) {
-      new import_obsidian6.Notice(t("\u8868\u683C\u5F62\u5F0F\u4E0D\u89C4\u8303\uFF1A\u6570\u636E\u884C\u7F3A\u5931\u6216\u683C\u5F0F\u6709\u8BEF", "Malformed table: data rows missing or invalid"));
+      new import_obsidian7.Notice(t("\u8868\u683C\u5F62\u5F0F\u4E0D\u89C4\u8303\uFF1A\u6570\u636E\u884C\u7F3A\u5931\u6216\u683C\u5F0F\u6709\u8BEF", "Malformed table: data rows missing or invalid"));
       return;
     }
     const insertLine = range.blockTo.line;
@@ -13563,7 +14281,7 @@ ${first}`, 0);
   selectVtableAbove(ed) {
     const block = findVtableBlockAbove(ed);
     if (!block) {
-      new import_obsidian6.Notice(t("\u4E0A\u65B9\u672A\u627E\u5230 vtable \u8868\u683C", "No vtable table found above"));
+      new import_obsidian7.Notice(t("\u4E0A\u65B9\u672A\u627E\u5230 vtable \u8868\u683C", "No vtable table found above"));
       return;
     }
     ed.setSelection(block.blockFrom, block.blockTo);
@@ -13572,12 +14290,12 @@ ${first}`, 0);
   /** 将新的表格源文本写回代码块内部（围栏之间的行） */
   writeBack(el, ctx, newSource) {
     const sourcePath = ctx.sourcePath;
-    let view = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
+    let view = this.app.workspace.getActiveViewOfType(import_obsidian7.MarkdownView);
     const switched = !!(view && view.file?.path !== sourcePath);
     if (!view || switched) {
       const owner = this.app.workspace.getLeavesOfType("markdown").find((leaf) => leaf.view.file?.path === sourcePath);
       if (!owner) {
-        new import_obsidian6.Notice(t("\u8868\u683C\u6240\u5728\u7B14\u8BB0\u5F53\u524D\u672A\u6253\u5F00\uFF0C\u672C\u6B21\u66F4\u6539\u672A\u5199\u5165", "Vtable: the note containing this table is not open; this change was not saved"));
+        new import_obsidian7.Notice(t("\u8868\u683C\u6240\u5728\u7B14\u8BB0\u5F53\u524D\u672A\u6253\u5F00\uFF0C\u672C\u6B21\u66F4\u6539\u672A\u5199\u5165", "Vtable: the note containing this table is not open; this change was not saved"));
         return;
       }
       view = owner.view;
@@ -13595,12 +14313,12 @@ ${first}`, 0);
       const fenceClose = editor.getLine(info.lineEnd).startsWith("```");
       const headSame = editor.getLine(info.lineStart + 1).slice(0, 16) === newSource.slice(0, 16);
       if (!fenceOpen || !fenceClose || !headSame) {
-        new import_obsidian6.Notice(t("\u8868\u683C\u6240\u5728\u7B14\u8BB0\u5185\u5BB9\u5DF2\u53D8\u5316\uFF0C\u672C\u6B21\u66F4\u6539\u672A\u5199\u5165", "Vtable: the note containing this table has changed; this change was not saved"));
+        new import_obsidian7.Notice(t("\u8868\u683C\u6240\u5728\u7B14\u8BB0\u5185\u5BB9\u5DF2\u53D8\u5316\uFF0C\u672C\u6B21\u66F4\u6539\u672A\u5199\u5165", "Vtable: the note containing this table has changed; this change was not saved"));
         return;
       }
     }
     if (!info) {
-      new import_obsidian6.Notice(t("\u65E0\u6CD5\u5B9A\u4F4D\u8868\u683C\u5728\u6587\u6863\u4E2D\u7684\u4F4D\u7F6E\uFF0C\u672C\u6B21\u66F4\u6539\u6682\u672A\u5199\u5165\u6587\u4EF6", "Vtable: table position in the document not found; this change was not written to file"));
+      new import_obsidian7.Notice(t("\u65E0\u6CD5\u5B9A\u4F4D\u8868\u683C\u5728\u6587\u6863\u4E2D\u7684\u4F4D\u7F6E\uFF0C\u672C\u6B21\u66F4\u6539\u6682\u672A\u5199\u5165\u6587\u4EF6", "Vtable: table position in the document not found; this change was not written to file"));
       return;
     }
     const scroller = el.closest(".cm-scroller");
@@ -13660,7 +14378,7 @@ ${first}`, 0);
     const info = ctx.getSectionInfo(el);
     if (!info)
       return;
-    const view = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
+    const view = this.app.workspace.getActiveViewOfType(import_obsidian7.MarkdownView);
     if (!view)
       return;
     const editor = view.editor;
@@ -13673,7 +14391,7 @@ ${first}`, 0);
     const info = ctx.getSectionInfo(el);
     if (!info)
       return;
-    const view = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
+    const view = this.app.workspace.getActiveViewOfType(import_obsidian7.MarkdownView);
     if (!view)
       return;
     const editor = view.editor;
@@ -13694,7 +14412,7 @@ ${first}`, 0);
     await this.saveData(this.settings);
   }
 };
-var VtSettingTab = class extends import_obsidian6.PluginSettingTab {
+var VtSettingTab = class extends import_obsidian7.PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
     /** 右键菜单文本框未保存缓冲：update() 重跑 render 回调时保住用户未点保存的输入 */
@@ -13767,38 +14485,61 @@ var VtSettingTab = class extends import_obsidian6.PluginSettingTab {
     host.empty();
     const section = host.createEl("details", { cls: "vt-style-section" });
     section.createEl("summary", { text: t("\u4F53\u9A8C\u81EA\u5B9A\u4E49", "Experience customization") });
-    new import_obsidian6.Setting(section).setName(t("\u56FE\u8868\u6A21\u677F", "Chart templates")).setDesc(t("\u628A\u5BF9\u5E94\u8BED\u8A00\u7684\u56FE\u8868\u6A21\u677F\uFF08\u67F1\u72B6\u56FE/\u997C\u56FE/\u6298\u7EBF\u56FE\uFF09\u6DFB\u52A0\u5230\u6A21\u677F\u6587\u4EF6\u5939\uFF0C\u5199\u5165\u68C0\u6D4B\u5230\u7684\u6A21\u677F\u76EE\u5F55\u3002", "Add the chart templates (bar/pie/line) in the chosen language to the detected templates folder.")).addButton((b) => b.setButtonText("+\u4E2D\u6587\u56FE\u8868\u6A21\u677F").onClick(() => {
-      this.plugin.addChartTemplates("zh").catch(() => new import_obsidian6.Notice(t("\u56FE\u8868\u6A21\u677F\u6DFB\u52A0\u5931\u8D25", "Failed to add chart templates")));
+    new import_obsidian7.Setting(section).setName(t("\u56FE\u8868\u6A21\u677F", "Chart templates")).setDesc(t("\u628A\u5BF9\u5E94\u8BED\u8A00\u7684\u56FE\u8868\u6A21\u677F\uFF08\u67F1\u72B6\u56FE/\u997C\u56FE/\u6298\u7EBF\u56FE\uFF09\u6DFB\u52A0\u5230\u6A21\u677F\u6587\u4EF6\u5939\uFF0C\u5199\u5165\u68C0\u6D4B\u5230\u7684\u6A21\u677F\u76EE\u5F55\u3002", "Add the chart templates (bar/pie/line) in the chosen language to the detected templates folder.")).addButton((b) => b.setButtonText("+\u4E2D\u6587\u56FE\u8868\u6A21\u677F").onClick(() => {
+      this.plugin.addChartTemplates("zh").catch(() => new import_obsidian7.Notice(t("\u56FE\u8868\u6A21\u677F\u6DFB\u52A0\u5931\u8D25", "Failed to add chart templates")));
     })).addButton((b) => b.setButtonText("+\u82F1\u6587\u56FE\u8868\u6A21\u677F").onClick(() => {
-      this.plugin.addChartTemplates("en").catch(() => new import_obsidian6.Notice(t("\u56FE\u8868\u6A21\u677F\u6DFB\u52A0\u5931\u8D25", "Failed to add chart templates")));
+      this.plugin.addChartTemplates("en").catch(() => new import_obsidian7.Notice(t("\u56FE\u8868\u6A21\u677F\u6DFB\u52A0\u5931\u8D25", "Failed to add chart templates")));
     }));
     const addToggle = (name, nameEn, desc, descEn, key) => {
-      new import_obsidian6.Setting(section).setName(t(name, nameEn)).setDesc(t(desc, descEn)).addToggle((tg) => tg.setValue(this.plugin.settings[key] ?? false).onChange(async (value) => {
+      new import_obsidian7.Setting(section).setName(t(name, nameEn)).setDesc(t(desc, descEn)).addToggle((tg) => tg.setValue(this.plugin.settings[key] ?? false).onChange(async (value) => {
         this.plugin.settings[key] = value;
         await this.plugin.saveSettings();
         if (key === "hideToolbarWhenRightMenuOpen")
           this.plugin.syncRightSidebarToolbar();
-        if (key === "useBottomBar")
-          this.plugin.toolbar.setBottomBar(value);
         if (key === "noColorFontWrapper") {
           this.plugin.toolbar.setNoWrapper(value);
           refreshAllTableAppearance();
         }
       }));
     };
-    addToggle(
-      "\u7535\u8111\u7AEF\u6D6E\u7A97\u5DE5\u5177\u680F",
-      "Desktop floating toolbar",
-      "\u5728\u7535\u8111\u7AEF\u7F16\u8F91\u5355\u5143\u683C\u65F6\u663E\u793A\u60AC\u6D6E\u683C\u5F0F\u5316\u5DE5\u5177\u680F",
-      "Show the floating formatting toolbar while editing cells on desktop",
-      "enableDesktopToolbar"
+    const addToolbarRow = (name, nameEn, desc, descEn, enableKey, styleKey) => {
+      let ddEl = null;
+      const updateDdState = (enabled) => {
+        if (!ddEl)
+          return;
+        ddEl.disabled = !enabled;
+        ddEl.classList.toggle("vt-select-disabled", !enabled);
+      };
+      new import_obsidian7.Setting(section).setName(t(name, nameEn)).setDesc(t(desc, descEn)).addDropdown((dd) => {
+        ddEl = dd.selectEl;
+        dd.addOption("floating", t("\u6D6E\u7A97\u5DE5\u5177\u680F", "Floating toolbar")).addOption("bottom", t("\u5E95\u90E8\u5DE5\u5177\u680F", "Bottom toolbar")).setValue(this.plugin.settings[styleKey] ?? "floating").onChange(async (val) => {
+          this.plugin.settings[styleKey] = val === "bottom" ? "bottom" : "floating";
+          await this.plugin.saveSettings();
+          this.plugin.syncToolbarStyle();
+        });
+        updateDdState(!!this.plugin.settings[enableKey]);
+      }).addToggle((tg) => tg.setValue(!!this.plugin.settings[enableKey]).onChange(async (value) => {
+        this.plugin.settings[enableKey] = value;
+        updateDdState(value);
+        await this.plugin.saveSettings();
+        this.plugin.syncToolbarStyle();
+      }));
+    };
+    addToolbarRow(
+      "\u7535\u8111\u7AEF\u5DE5\u5177\u680F",
+      "Desktop toolbar",
+      "\u5728\u7535\u8111\u7AEF\u7F16\u8F91\u5355\u5143\u683C\u65F6\u663E\u793A\u5DE5\u5177\u680F\uFF1B\u5173\u95ED\u540E\u4E0D\u663E\u793A\u4E14\u6837\u5F0F\u4E0B\u62C9\u4E0D\u53EF\u9009\u3002",
+      "Show toolbar while editing cells on desktop; when off, style selection is disabled.",
+      "enableDesktopToolbar",
+      "desktopToolbarStyle"
     );
-    addToggle(
-      "\u79FB\u52A8\u7AEF\u6D6E\u7A97\u5DE5\u5177\u680F",
-      "Mobile / tablet floating toolbar",
-      "\u5728\u624B\u673A/\u5E73\u677F\u8BBE\u5907\u4E0A\u7F16\u8F91\u5355\u5143\u683C\u65F6\u663E\u793A\u60AC\u6D6E\u683C\u5F0F\u5316\u5DE5\u5177\u680F",
-      "Show the floating toolbar while editing cells on phones and tablets",
-      "enableMobileToolbar"
+    addToolbarRow(
+      "\u79FB\u52A8\u7AEF\u5DE5\u5177\u680F",
+      "Mobile / tablet toolbar",
+      "\u5728\u624B\u673A/\u5E73\u677F\u8BBE\u5907\u4E0A\u7F16\u8F91\u5355\u5143\u683C\u65F6\u663E\u793A\u5DE5\u5177\u680F\uFF1B\u5173\u95ED\u540E\u4E0D\u663E\u793A\u4E14\u6837\u5F0F\u4E0B\u62C9\u4E0D\u53EF\u9009\u3002",
+      "Show toolbar while editing cells on phones and tablets; when off, style selection is disabled.",
+      "enableMobileToolbar",
+      "mobileToolbarStyle"
     );
     addToggle(
       "\u6A21\u5F0F\u5207\u6362\u6309\u94AE",
@@ -13871,13 +14612,6 @@ var VtSettingTab = class extends import_obsidian6.PluginSettingTab {
       "enableMobileFillHandle"
     );
     addToggle(
-      "\u5E95\u90E8\u5DE5\u5177\u680F",
-      "Bottom toolbar",
-      "\u7528\u8D34\u8FD1\u5B98\u65B9\u98CE\u683C\u7684\u5E95\u90E8\u5DE5\u5177\u680F\u66FF\u4EE3\u6D6E\u52A8\u5DE5\u5177\u680F\uFF0C\u53EF\u5DE6\u53F3\u6ED1\u52A8\u67E5\u770B\u66F4\u591A\u529F\u80FD\u3002",
-      "Replace the floating toolbar with an Obsidian-style bottom toolbar that slides horizontally for more actions.",
-      "useBottomBar"
-    );
-    addToggle(
       "\u989C\u8272/\u5B57\u53F7\u65E0\u5305\u88F9",
       "No wrapper for color & font size",
       "\u5F00\u542F\u540E\u989C\u8272\u4E0E\u5B57\u53F7\u6807\u7B7E\u6C38\u4E0D\u663E\u793A\u5305\u88F9\u3001\u65E0\u6CD5\u624B\u52A8\u7F16\u8F91\u5305\u88F9\uFF1B\u5173\u95ED\u5219\u6CBF\u7528\u539F\u6765\u7684\u6807\u7B7E\u7F16\u8F91\u903B\u8F91\u3002",
@@ -13885,7 +14619,7 @@ var VtSettingTab = class extends import_obsidian6.PluginSettingTab {
       "noColorFontWrapper"
     );
     const addSlider = (name, nameEn, desc, descEn, key, min, max, step) => {
-      new import_obsidian6.Setting(section).setName(t(name, nameEn)).setDesc(t(desc, descEn)).addSlider((s) => s.setLimits(min, max, step).setValue(this.plugin.settings[key] ?? 0).onChange(async (value) => {
+      new import_obsidian7.Setting(section).setName(t(name, nameEn)).setDesc(t(desc, descEn)).addSlider((s) => s.setLimits(min, max, step).setValue(this.plugin.settings[key] ?? 0).onChange(async (value) => {
         this.plugin.settings[key] = value;
         await this.plugin.saveSettings();
         if (key === "defaultColWidth" || key === "defaultRowHeight") {
@@ -13957,12 +14691,12 @@ var VtSettingTab = class extends import_obsidian6.PluginSettingTab {
     host.empty();
     const styleSection = host.createEl("details", { cls: "vt-style-section" });
     styleSection.createEl("summary", { text: t("\u8868\u683C\u6837\u5F0F", "Table style") });
-    new import_obsidian6.Setting(styleSection).setName(t("\u8868\u683C\u5916\u6846\u5706\u89D2", "Table corner radius")).setDesc(t("\u62D6\u52A8\u8C03\u6574\u8868\u683C\u56DB\u4E2A\u5916\u89D2\u7684\u5706\u89D2\u5927\u5C0F\uFF0C0 \u4E3A\u76F4\u89D2\u3002\u4FEE\u6539\u540E\u5BF9\u6240\u6709\u5DF2\u6253\u5F00\u7684\u8868\u683C\u5373\u65F6\u751F\u6548\uFF08\u5168\u5C40\u8BBE\u7F6E\uFF0C\u4E0D\u80FD\u5BF9\u5355\u4E2A\u8868\u683C\u53D6\u6D88\uFF09\u3002", "Rounded corners of the table outline, 0 = square. Applies to all open tables immediately (global only, cannot be disabled per table).")).addSlider((s) => s.setLimits(0, 20, 1).setValue(this.plugin.settings.tableRadius).onChange(async (value) => {
+    new import_obsidian7.Setting(styleSection).setName(t("\u8868\u683C\u5916\u6846\u5706\u89D2", "Table corner radius")).setDesc(t("\u62D6\u52A8\u8C03\u6574\u8868\u683C\u56DB\u4E2A\u5916\u89D2\u7684\u5706\u89D2\u5927\u5C0F\uFF0C0 \u4E3A\u76F4\u89D2\u3002\u4FEE\u6539\u540E\u5BF9\u6240\u6709\u5DF2\u6253\u5F00\u7684\u8868\u683C\u5373\u65F6\u751F\u6548\uFF08\u5168\u5C40\u8BBE\u7F6E\uFF0C\u4E0D\u80FD\u5BF9\u5355\u4E2A\u8868\u683C\u53D6\u6D88\uFF09\u3002", "Rounded corners of the table outline, 0 = square. Applies to all open tables immediately (global only, cannot be disabled per table).")).addSlider((s) => s.setLimits(0, 20, 1).setValue(this.plugin.settings.tableRadius).onChange(async (value) => {
       this.plugin.settings.tableRadius = value;
       await this.plugin.saveSettings();
       refreshAllTableAppearance();
     }));
-    new import_obsidian6.Setting(styleSection).setName(t("\u8868\u5934\u5E95\u8272", "Header background")).setDesc(t("\u4E3B\u9898\u8272\u4F1A\u81EA\u52A8\u9002\u914D\u6587\u5B57\u989C\u8272\uFF08\u5E95\u8272\u6DF1\u5219\u767D\u5B57\uFF0C\u6D45\u5219\u9ED1\u5B57\uFF09\uFF1B\u7B2C\u4E00\u884C\u53C2\u4E0E\u4E0A\u4E0B\u5408\u5E76\u65F6\u5E95\u8272\u81EA\u52A8\u505C\u7528\u3002", "Theme color adapts text color automatically; disabled while the first row participates in vertical merges.")).addDropdown((d) => d.addOptions({
+    new import_obsidian7.Setting(styleSection).setName(t("\u8868\u5934\u5E95\u8272", "Header background")).setDesc(t("\u4E3B\u9898\u8272\u4F1A\u81EA\u52A8\u9002\u914D\u6587\u5B57\u989C\u8272\uFF08\u5E95\u8272\u6DF1\u5219\u767D\u5B57\uFF0C\u6D45\u5219\u9ED1\u5B57\uFF09\uFF1B\u7B2C\u4E00\u884C\u53C2\u4E0E\u4E0A\u4E0B\u5408\u5E76\u65F6\u5E95\u8272\u81EA\u52A8\u505C\u7528\u3002", "Theme color adapts text color automatically; disabled while the first row participates in vertical merges.")).addDropdown((d) => d.addOptions({
       "none": t("\u65E0\u8868\u5934\u5E95\u8272\uFF08\u9ED8\u8BA4\uFF09", "None (default)"),
       "theme": t("\u4E3B\u9898\u8272", "Theme color"),
       "custom": t("\u81EA\u5B9A\u4E49\u989C\u8272", "Custom color")
@@ -13973,7 +14707,7 @@ var VtSettingTab = class extends import_obsidian6.PluginSettingTab {
       this.buildStyleSection(host);
     }));
     if (this.plugin.settings.headerStyle === "custom") {
-      const colorSetting = new import_obsidian6.Setting(styleSection).setName(t("\u81EA\u5B9A\u4E49\u8868\u5934\u989C\u8272", "Custom header color")).setDesc(t("\u586B\u5199\u5341\u516D\u8FDB\u5236\u989C\u8272\u7F16\u7801\uFF0C\u5982 #4a90d9", "Hex color, e.g. #4a90d9"));
+      const colorSetting = new import_obsidian7.Setting(styleSection).setName(t("\u81EA\u5B9A\u4E49\u8868\u5934\u989C\u8272", "Custom header color")).setDesc(t("\u586B\u5199\u5341\u516D\u8FDB\u5236\u989C\u8272\u7F16\u7801\uFF0C\u5982 #4a90d9", "Hex color, e.g. #4a90d9"));
       const preview = createSpan();
       preview.className = "vt-color-preview";
       preview.style.background = this.plugin.settings.headerColor;
@@ -13987,7 +14721,7 @@ var VtSettingTab = class extends import_obsidian6.PluginSettingTab {
         }
       }));
     }
-    new import_obsidian6.Setting(styleSection).setName(t("\u8868\u683C\u7EBF\u98CE\u683C", "Table line style")).setDesc(t("\u4E09\u7EBF\u8868=\u9876\u7EBF/\u8868\u5934\u4E0B\u7EBF/\u5E95\u7EBF\uFF1B\u65E0\u683C\u7EBF=\u6CA1\u6709\u4EFB\u4F55\u683C\u7EBF\uFF1B\u5168\u6A2A\u7EBF=\u53EA\u4FDD\u7559\u6A2A\u7EBF\u3002\u4EC5\u663E\u793A\u6001\u5E94\u7528\uFF0C\u7F16\u8F91\u5355\u5143\u683C\u65F6\u4FDD\u6301\u539F\u72B6\u3002", "Three-line / no grid / horizontal-only. Applied when not editing cells.")).addDropdown((d) => d.addOptions({
+    new import_obsidian7.Setting(styleSection).setName(t("\u8868\u683C\u7EBF\u98CE\u683C", "Table line style")).setDesc(t("\u4E09\u7EBF\u8868=\u9876\u7EBF/\u8868\u5934\u4E0B\u7EBF/\u5E95\u7EBF\uFF1B\u65E0\u683C\u7EBF=\u6CA1\u6709\u4EFB\u4F55\u683C\u7EBF\uFF1B\u5168\u6A2A\u7EBF=\u53EA\u4FDD\u7559\u6A2A\u7EBF\u3002\u4EC5\u663E\u793A\u6001\u5E94\u7528\uFF0C\u7F16\u8F91\u5355\u5143\u683C\u65F6\u4FDD\u6301\u539F\u72B6\u3002", "Three-line / no grid / horizontal-only. Applied when not editing cells.")).addDropdown((d) => d.addOptions({
       "none": t("\u65E0\uFF08\u9ED8\u8BA4\uFF09", "None (default)"),
       "three": t("\u4E09\u7EBF\u8868", "Three-line table"),
       "noline": t("\u65E0\u683C\u7EBF", "No grid lines"),
@@ -14001,7 +14735,7 @@ var VtSettingTab = class extends import_obsidian6.PluginSettingTab {
       await this.plugin.saveSettings();
       refreshAllTableAppearance();
     }));
-    new import_obsidian6.Setting(styleSection).setName(t("\u9694\u884C\u53D8\u8272", "Zebra stripes")).setDesc(t("\u6BCF\u9694\u4E00\u884C\u81EA\u52A8\u586B\u8272\uFF08\u53EF\u88AB\u5355\u683C\u5E95\u8272\u8986\u76D6\uFF09\u3002\u542F\u7528\u8868\u5934\u5E95\u8272\u65F6\u4ECE\u7B2C 3 \u884C\u5F00\u59CB\u3002\u547D\u4EE4\u300C\u9694\u884C\u53D8\u8272\u6837\u5F0F\u300D\u4F7F\u7528\u8FD9\u91CC\u6700\u540E\u4E00\u6B21\u8BBE\u7F6E\u7684\u989C\u8272\u3002", 'Fills every other row (single-cell colors still win). Starts at row 3 when the header background is on. The "Zebra stripe style" command uses the last color configured here.')).addDropdown((d) => d.addOptions({
+    new import_obsidian7.Setting(styleSection).setName(t("\u9694\u884C\u53D8\u8272", "Zebra stripes")).setDesc(t("\u6BCF\u9694\u4E00\u884C\u81EA\u52A8\u586B\u8272\uFF08\u53EF\u88AB\u5355\u683C\u5E95\u8272\u8986\u76D6\uFF09\u3002\u542F\u7528\u8868\u5934\u5E95\u8272\u65F6\u4ECE\u7B2C 3 \u884C\u5F00\u59CB\u3002\u547D\u4EE4\u300C\u9694\u884C\u53D8\u8272\u6837\u5F0F\u300D\u4F7F\u7528\u8FD9\u91CC\u6700\u540E\u4E00\u6B21\u8BBE\u7F6E\u7684\u989C\u8272\u3002", 'Fills every other row (single-cell colors still win). Starts at row 3 when the header background is on. The "Zebra stripe style" command uses the last color configured here.')).addDropdown((d) => d.addOptions({
       "none": t("\u65E0\uFF08\u547D\u4EE4\u65F6\u7528\u4E3B\u9898\u8272\uFF09", "None (command falls back to theme)"),
       "theme": t("\u4E3B\u9898\u8272", "Theme color"),
       "custom": t("\u81EA\u5B9A\u4E49\u989C\u8272", "Custom color")
@@ -14016,7 +14750,7 @@ var VtSettingTab = class extends import_obsidian6.PluginSettingTab {
       refreshAllTableAppearance();
     }));
     if (this.plugin.settings.zebraStyle === "custom") {
-      const zcSetting = new import_obsidian6.Setting(styleSection).setName(t("\u9694\u884C\u53D8\u8272\u81EA\u5B9A\u4E49\u989C\u8272", "Custom zebra color")).setDesc(t("\u586B\u5199\u5341\u516D\u8FDB\u5236\u989C\u8272\u7F16\u7801\uFF0C\u5982 #e8f0fe\u3002\u989C\u8272\u8FC7\u6DF1\u65F6\u6587\u5B57\u81EA\u52A8\u53CD\u767D\u3002", "Hex color, e.g. #e8f0fe. Dark colors get white text automatically."));
+      const zcSetting = new import_obsidian7.Setting(styleSection).setName(t("\u9694\u884C\u53D8\u8272\u81EA\u5B9A\u4E49\u989C\u8272", "Custom zebra color")).setDesc(t("\u586B\u5199\u5341\u516D\u8FDB\u5236\u989C\u8272\u7F16\u7801\uFF0C\u5982 #e8f0fe\u3002\u989C\u8272\u8FC7\u6DF1\u65F6\u6587\u5B57\u81EA\u52A8\u53CD\u767D\u3002", "Hex color, e.g. #e8f0fe. Dark colors get white text automatically."));
       const zcPreview = createSpan();
       zcPreview.className = "vt-color-preview";
       zcPreview.style.background = this.plugin.settings.zebraColor;
@@ -14030,7 +14764,7 @@ var VtSettingTab = class extends import_obsidian6.PluginSettingTab {
         }
       }));
     }
-    new import_obsidian6.Setting(styleSection).setName(t("\u5BFC\u51FA Markdown \u4FDD\u7559\u5BF9\u9F50\u4E0E\u5E95\u8272", "Keep alignment & colors in Markdown export")).setDesc(t('\u8F6C\u4E3A Markdown \u8868\u683C\u65F6\uFF0C\u7528\u5D4C\u5957 HTML \u6807\u7B7E\uFF08<center>\u3001<span style="background-color:..."> \u7B49\uFF09\u4FDD\u7559\u5355\u5143\u683C\u7684\u5BF9\u9F50\u4E0E\u5E95\u8272\u3002', 'When converting to Markdown, wrap cells in nested HTML tags (<center>, <span style="background-color:...">, etc.) to preserve alignment and colors.')).addToggle((t2) => t2.setValue(this.plugin.settings.mdHtmlTags).onChange(async (value) => {
+    new import_obsidian7.Setting(styleSection).setName(t("\u5BFC\u51FA Markdown \u4FDD\u7559\u5BF9\u9F50\u4E0E\u5E95\u8272", "Keep alignment & colors in Markdown export")).setDesc(t('\u8F6C\u4E3A Markdown \u8868\u683C\u65F6\uFF0C\u7528\u5D4C\u5957 HTML \u6807\u7B7E\uFF08<center>\u3001<span style="background-color:..."> \u7B49\uFF09\u4FDD\u7559\u5355\u5143\u683C\u7684\u5BF9\u9F50\u4E0E\u5E95\u8272\u3002', 'When converting to Markdown, wrap cells in nested HTML tags (<center>, <span style="background-color:...">, etc.) to preserve alignment and colors.')).addToggle((t2) => t2.setValue(this.plugin.settings.mdHtmlTags).onChange(async (value) => {
       this.plugin.settings.mdHtmlTags = value;
       await this.plugin.saveSettings();
     }));
@@ -14038,9 +14772,9 @@ var VtSettingTab = class extends import_obsidian6.PluginSettingTab {
   }
   /** 右键菜单自定义板块：文本框（一行一项，"---"=分隔线）+ 保存按钮 + 对照表 */
   displayContextMenuSection(containerEl) {
-    new import_obsidian6.Setting(containerEl).setName(t("\u53F3\u952E\u83DC\u5355\u81EA\u5B9A\u4E49", "Context menu customization")).setHeading();
+    new import_obsidian7.Setting(containerEl).setName(t("\u53F3\u952E\u83DC\u5355\u81EA\u5B9A\u4E49", "Context menu customization")).setHeading();
     const taRef = { el: null };
-    const taSetting = new import_obsidian6.Setting(containerEl).setName(t("\u83DC\u5355\u7ED3\u6784\uFF08\u6587\u672C\u65B9\u5F0F\uFF09", "Menu layout (text)")).setDesc(t(
+    const taSetting = new import_obsidian7.Setting(containerEl).setName(t("\u83DC\u5355\u7ED3\u6784\uFF08\u6587\u672C\u65B9\u5F0F\uFF09", "Menu layout (text)")).setDesc(t(
       '\u4E00\u884C\u4EE3\u8868\u83DC\u5355\u91CC\u7684\u4E00\u884C\uFF1B"---" \u4EE3\u8868\u5206\u9694\u7EBF\uFF1B"cmd:\u547D\u4EE4id" \u4EE3\u8868\u4EFB\u610F Obsidian \u547D\u4EE4\uFF1B"\u52A8\u4F5Cid|\u56FE\u6807\u540D" \u53EF\u81EA\u5B9A\u4E49\u56FE\u6807\uFF08\u56FE\u6807\u90E8\u5206\u53EF\u7701\u7565\uFF09\u3002\u4FEE\u6539\u540E\u8BF7\u70B9\u51FB\u4E0B\u65B9\u4FDD\u5B58\u6309\u94AE\u3002',
       'One menu row per line; "---" = separator; "cmd:commandId" = any Obsidian command; "actionId|iconName" overrides the icon. Press Save below to apply.'
     )).then((s) => {
@@ -14054,13 +14788,13 @@ var VtSettingTab = class extends import_obsidian6.PluginSettingTab {
     ta.addEventListener("input", () => {
       this.menuTaBuf = ta.value;
     });
-    new import_obsidian6.Setting(containerEl).setName(t("\u4FDD\u5B58\u83DC\u5355\u914D\u7F6E", "Save menu layout")).setDesc(t("\u70B9\u51FB\u4FDD\u5B58\u540E\u7ACB\u5373\u5BF9\u6240\u6709\u8868\u683C\u751F\u6548\uFF1B\u672A\u4FDD\u5B58\u7684\u4FEE\u6539\u5728\u5173\u95ED\u8BBE\u7F6E\u540E\u4E22\u5F03\u3002", "Applies to all tables immediately; unsaved edits are discarded when settings close.")).addButton((b) => b.setButtonText(t("\u4FDD\u5B58", "Save")).setCta().onClick(async () => {
+    new import_obsidian7.Setting(containerEl).setName(t("\u4FDD\u5B58\u83DC\u5355\u914D\u7F6E", "Save menu layout")).setDesc(t("\u70B9\u51FB\u4FDD\u5B58\u540E\u7ACB\u5373\u5BF9\u6240\u6709\u8868\u683C\u751F\u6548\uFF1B\u672A\u4FDD\u5B58\u7684\u4FEE\u6539\u5728\u5173\u95ED\u8BBE\u7F6E\u540E\u4E22\u5F03\u3002", "Applies to all tables immediately; unsaved edits are discarded when settings close.")).addButton((b) => b.setButtonText(t("\u4FDD\u5B58", "Save")).setCta().onClick(async () => {
       if (!taRef.el)
         return;
       this.plugin.settings.contextMenu = taRef.el.value;
       this.menuTaBuf = null;
       await this.plugin.saveSettings();
-      new import_obsidian6.Notice(t("\u53F3\u952E\u83DC\u5355\u914D\u7F6E\u5DF2\u4FDD\u5B58", "Context menu saved"));
+      new import_obsidian7.Notice(t("\u53F3\u952E\u83DC\u5355\u914D\u7F6E\u5DF2\u4FDD\u5B58", "Context menu saved"));
     }));
     const wrap = containerEl.createDiv({ cls: "vt-menu-lookup" });
     wrap.createDiv({
@@ -14094,7 +14828,7 @@ var VtSettingTab = class extends import_obsidian6.PluginSettingTab {
           cls: "vt-icon-cell" + (name === cur ? " is-selected" : ""),
           attr: { title: name, "aria-label": name }
         });
-        (0, import_obsidian6.setIcon)(cell2, name);
+        (0, import_obsidian7.setIcon)(cell2, name);
         cell2.addEventListener("click", () => {
           genIcon.value = name;
           if (selectedLine)
@@ -14114,7 +14848,7 @@ var VtSettingTab = class extends import_obsidian6.PluginSettingTab {
       const icon = genIcon.value.trim();
       const line = icon ? `${selectedLine}|${icon}` : selectedLine;
       void navigator.clipboard?.writeText(line);
-      new import_obsidian6.Notice(t("\u5DF2\u590D\u5236\uFF0C\u8BF7\u7C98\u8D34\u5230\u4E0A\u65B9\u6587\u672C\u6846", "Copied \u2014 paste it into the box above"));
+      new import_obsidian7.Notice(t("\u5DF2\u590D\u5236\uFF0C\u8BF7\u7C98\u8D34\u5230\u4E0A\u65B9\u6587\u672C\u6846", "Copied \u2014 paste it into the box above"));
     });
     const sources = [];
     for (const [id, act] of Object.entries(VT_MENU_ACTIONS)) {
@@ -14292,7 +15026,7 @@ function findVtableBlockAbove(ed) {
   }
   return best;
 }
-var VtDonationModal = class extends import_obsidian6.Modal {
+var VtDonationModal = class extends import_obsidian7.Modal {
   onOpen() {
     this.modalEl.addClass("vt-donation-modal");
     const { contentEl } = this;
@@ -14302,7 +15036,7 @@ var VtDonationModal = class extends import_obsidian6.Modal {
       cls: "clickable-icon vt-donation-back-btn",
       attr: { "aria-label": t("\u8FD4\u56DE", "Back") }
     });
-    (0, import_obsidian6.setIcon)(backBtn, "arrow-left");
+    (0, import_obsidian7.setIcon)(backBtn, "arrow-left");
     backBtn.addEventListener("click", () => this.close());
     const img = contentEl.createEl("img", { cls: "vt-donation-img" });
     img.src = WECHAT_QR_BASE64;
@@ -14312,7 +15046,7 @@ var VtDonationModal = class extends import_obsidian6.Modal {
     this.contentEl.empty();
   }
 };
-var VtColorModal = class extends import_obsidian6.Modal {
+var VtColorModal = class extends import_obsidian7.Modal {
   constructor(app, initial, onOk) {
     super(app);
     this.selected = null;
@@ -14355,7 +15089,7 @@ var VtColorModal = class extends import_obsidian6.Modal {
     }
     const clear = grid.createEl("button", { cls: "vt-color-swatch vt-color-clear" });
     clear.title = "\u65E0\u586B\u5145";
-    (0, import_obsidian6.setIcon)(clear, "paintbrush");
+    (0, import_obsidian7.setIcon)(clear, "paintbrush");
     clear.addEventListener("click", () => select(clear, null));
     swatches.push(clear);
     if (!this.selected)
@@ -14387,7 +15121,7 @@ var VtColorModal = class extends import_obsidian6.Modal {
   confirm() {
     const v = this.inputEl.value.trim();
     if (v && !CSS.supports("background-color", v)) {
-      new import_obsidian6.Notice(t("\u65E0\u6548\u7684\u989C\u8272\u7F16\u7801", "Invalid color code"));
+      new import_obsidian7.Notice(t("\u65E0\u6548\u7684\u989C\u8272\u7F16\u7801", "Invalid color code"));
       return;
     }
     this.close();

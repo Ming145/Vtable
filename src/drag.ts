@@ -35,7 +35,43 @@ const _isTouch = Platform.isMobile || Platform.isTablet;
 const GRIP = _isTouch ? 24 : 16;    // 把手热区边长（视口 fixed）：行把手宽度
 const GRIP_COL = _isTouch ? 16 : 12; // 列把手高度：比行把手窄——列把手带（表格顶缘外）与模式栏（文档流悬于表上方）原本重叠 12px，把手 z-index 1000 盖住模式按钮导致点不到；缩小后配合模式栏抬高彻底错开
 const GAP = 2;             // 悬浮于表格边缘外的间距
-const EDGE_GAP_TOUCH = 26; // 触屏：列把手贴右缘时与加号右条（wrap 右缘外 2px）保持的避让间距
+const EDGE_GAP_TOUCH = 26; // 触屏：仅当列把手与右缘加号条真实重叠时保留的避让间距
+
+/** 计算列把手的视口矩形（纯函数，便于单测）。
+ *  过去触屏上无条件对 rightLimit 扣 EDGE_GAP_TOUCH (26px)，导致未与加号条重叠时
+ *  末尾列把手也被硬截掉 26px：宽列整体左偏 13px，窄列只剩 1 点甚至完全消失。
+ *  现在仅在把手与右缘加号条存在垂直重叠且加号条被编辑区右缘向内推挤时才避让。 */
+export function computeColGripBox(opts: {
+        colLeft: number;
+        colWidth: number;
+        wrapLeft: number;
+        wrapRight: number;
+        wrapTop: number;
+        tableTop: number;
+        docTop: number;
+        docBottom: number;
+        docRight: number;
+        gripHeight: number;
+        gap: number;
+        isTouch: boolean;
+        edgeGapTouch: number;
+}): { left: number; top: number; width: number; height: number } | null {
+        const top = Math.max(
+                opts.docTop + opts.gap,
+                Math.min(opts.tableTop - opts.gripHeight - opts.gap, opts.docBottom - opts.gripHeight - 2),
+        );
+        const colBarTop = Math.max(opts.docTop + 2, opts.wrapTop);
+        const colBarOverlapsVertically = top + opts.gripHeight > colBarTop;
+        const colBarPushedInward = opts.docRight - 18 < opts.wrapRight + 2;
+        const rightLimit = opts.isTouch && colBarOverlapsVertically && colBarPushedInward
+                ? Math.min(opts.wrapRight, opts.docRight - opts.edgeGapTouch)
+                : opts.wrapRight;
+        const visL = Math.max(opts.colLeft, opts.wrapLeft);
+        const visR = Math.min(opts.colLeft + opts.colWidth, rightLimit);
+        const visW = visR - visL;
+        if (visW <= 0) return null;
+        return { left: visL, top, width: visW, height: opts.gripHeight };
+}
 
 /** 模块级：最近一次鼠标位置（跨渲染实例）——拖动写回重渲染后恢复把手显隐（问题 4） */
 let lastMouse: { x: number; y: number } | null = null;
@@ -146,14 +182,15 @@ export function bindRowColDrag(
         const placeGrips = () => {
                 const tb = tableRect();
                 const wr = wrap.getBoundingClientRect();
-                // 触屏：列把手右端避让加号右条（wrap 右缘外），留出触摸空间
-                const rightLimit = _isTouch ? wr.right - EDGE_GAP_TOUCH : wr.right;
+                const wrapRight = wrap.clientWidth > 0 ? wr.left + wrap.clientWidth : wr.right;
                 // 文档区视口范围 = 编辑器滚动容器（.cm-scroller）的视口 rect：把手钳进文档输入区，
                 // 滚到最顶/最底时不会贴到 app 顶栏/底栏上（此前钳视口 [0, vh]，把手"飞出文档边界"）；
                 // iPad 软键盘顶起压缩可视区时 scroller 底缘即可视底，语义同前
                 const scroller = wrap.closest<HTMLElement>('.cm-scroller');
-                const docTop = scroller ? scroller.getBoundingClientRect().top : 0;
-                const docBottom = scroller ? scroller.getBoundingClientRect().bottom : window.innerHeight;
+                const scRect = scroller ? scroller.getBoundingClientRect() : null;
+                const docTop = scRect ? scRect.top : 0;
+                const docBottom = scRect ? scRect.bottom : window.innerHeight;
+                const docRight = scRect ? scRect.right : window.innerWidth;
                 rows.forEach((tr, r) => {
                         const g = rowGrips[r];
                         if (!g.classList.contains('vt-drag-on')) return;
@@ -173,18 +210,28 @@ export function bindRowColDrag(
                 });
                 colGrips.forEach((g, c) => {
                         if (!g.classList.contains('vt-drag-on')) return;
-                        // fixed 定位必须用视口坐标：colX 相对表格，+ tb.left 即视口 x（此前误减 wrap.left 变成 wrap 内坐标，编辑区不在视口原点时列把手整体飘走 → 列把手"不显示"的根因）
-                        // 水平可见段：列滚出视口左/右缘时横条缩到可见部分（自动居中于可见段），完全滚出则隐藏
-                        const cl = colX(c) + tb.left;
-                        const visL = Math.max(cl, wr.left);
-                        const visR = Math.min(cl + colW(c), rightLimit);
-                        const visW = visR - visL;
-                        if (visW <= 0) { g.style.display = `none`; return; }
+                        // fixed 定位必须用视口坐标：colX 相对表格，+ tb.left 即视口 x
+                        const box = computeColGripBox({
+                                colLeft: colX(c) + tb.left,
+                                colWidth: colW(c),
+                                wrapLeft: wr.left,
+                                wrapRight,
+                                wrapTop: wr.top,
+                                tableTop: tb.top,
+                                docTop,
+                                docBottom,
+                                docRight,
+                                gripHeight: GRIP_COL,
+                                gap: GAP,
+                                isTouch: _isTouch,
+                                edgeGapTouch: EDGE_GAP_TOUCH,
+                        });
+                        if (!box) { g.style.display = `none`; return; }
                         g.style.display = ``;
-                        g.style.left = `${visL}px`;
-                        g.style.top = `${Math.max(docTop + GAP, Math.min(tb.top - GRIP_COL - GAP, docBottom - GRIP_COL - 2))}px`;
-                        g.style.width = `${visW}px`;
-                        g.style.height = `${GRIP_COL}px`;
+                        g.style.left = `${box.left}px`;
+                        g.style.top = `${box.top}px`;
+                        g.style.width = `${box.width}px`;
+                        g.style.height = `${box.height}px`;
                 });
         };
 
@@ -394,7 +441,7 @@ export function bindRowColDrag(
                 startDrag(e, dir, from, e.shiftKey);
                 window.addEventListener('pointermove', onDragMove);
                 window.addEventListener('pointerup', onDragUp);
-                window.addEventListener('pointercancel', onDragUp);
+                window.addEventListener('pointercancel', onDragCancel);
         };
 
         const onDragMove = (e: PointerEvent) => {
@@ -431,10 +478,21 @@ export function bindRowColDrag(
                 }
         };
 
-        const onDragUp = (e: PointerEvent) => {
+        const detachDragListeners = () => {
                 window.removeEventListener('pointermove', onDragMove);
                 window.removeEventListener('pointerup', onDragUp);
-                window.removeEventListener('pointercancel', onDragUp);
+                window.removeEventListener('pointercancel', onDragCancel);
+        };
+
+        const onDragCancel = () => {
+                detachDragListeners();
+                drag = null;
+                hideLine();
+                apply();
+        };
+
+        const onDragUp = (e: PointerEvent) => {
+                detachDragListeners();
                 const d = drag;
                 drag = null;
                 hideLine();
@@ -448,8 +506,8 @@ export function bindRowColDrag(
                         apply();
                         return;
                 }
-                if (d.badNow) {
-                        // 松手时停在非法落点（跨界拆散合并格子）→ 不动（表格从未重排，即回弹语义）(4a)
+                if (d.badNow || d.curB === d.from) {
+                        // 松手时停在非法落点（跨界拆散合并格子）或未离位 → 不动（表格从未重排，即回弹语义）(4a)
                         apply();
                         return;
                 }
@@ -487,10 +545,16 @@ export function bindRowColDrag(
         };
 
         for (let r = 0; r < rows.length; r++) {
-                if (rowOk[r]) rowGrips[r].addEventListener('pointerdown', onGripDown('row', r));
+                if (rowOk[r]) {
+                        rowGrips[r].addEventListener('touchstart', (e) => e.preventDefault(), { passive: false });
+                        rowGrips[r].addEventListener('pointerdown', onGripDown('row', r));
+                }
         }
         for (let c = 0; c < cols; c++) {
-                if (colOk[c]) colGrips[c].addEventListener('pointerdown', onGripDown('col', c));
+                if (colOk[c]) {
+                        colGrips[c].addEventListener('touchstart', (e) => e.preventDefault(), { passive: false });
+                        colGrips[c].addEventListener('pointerdown', onGripDown('col', c));
+                }
         }
 
         /* ===== rAF 同步：显隐时位置每帧校准（滚动/布局变化）；实例被替换或销毁时自清理 ===== */
@@ -513,7 +577,11 @@ export function bindRowColDrag(
                 }
         };
         window.requestAnimationFrame(tick);
-        const onScroll = () => { if (!drag && rowGrips.some(g => g.classList.contains('vt-drag-on'))) placeGrips(); };
+        const onScroll = () => {
+                if (!drag && (rowGrips.some(g => g.classList.contains('vt-drag-on')) || colGrips.some(g => g.classList.contains('vt-drag-on')))) {
+                        placeGrips();
+                }
+        };
         wrap.addEventListener('scroll', onScroll, { passive: true });
 
         // 重渲染后恢复把手显隐（三条路按优先级）：

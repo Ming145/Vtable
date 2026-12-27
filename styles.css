@@ -57,7 +57,8 @@
         overflow: hidden;
 }
 
-/* HS/RC 模式启用横向滚动 */
+/* OL/HS/RC 模式启用横向滚动 */
+.vt-table-wrap.vt-ol-scroll,
 .vt-table-wrap.vt-hs-scroll,
 .vt-table-wrap.vt-rc-scroll {
         overflow-x: auto;
@@ -69,18 +70,15 @@
         max-width: 100%;
 }
 
-/* HS/RC 模式：隐藏原生滚动条，使用自定义滚动条 */
+/* OL/HS/RC 模式：隐藏原生滚动条，使用自定义滚动条 */
+.vt-table-wrap.vt-ol-scroll,
 .vt-table-wrap.vt-hs-scroll,
 .vt-table-wrap.vt-rc-scroll {
         scrollbar-width: none;
         -ms-overflow-style: none;
 }
 /* Chromium 老版（<121）不支持 scrollbar-width，webkit 伪元素等价兜底 */
-.vt-table-wrap.vt-hs-scroll::-webkit-scrollbar,
-.vt-table-wrap.vt-rc-scroll::-webkit-scrollbar {
-        display: none;
-}
-
+.vt-table-wrap.vt-ol-scroll::-webkit-scrollbar,
 .vt-table-wrap.vt-hs-scroll::-webkit-scrollbar,
 .vt-table-wrap.vt-rc-scroll::-webkit-scrollbar {
         display: none;
@@ -274,7 +272,7 @@ table.vt-mode-rc td {
         inset: 0;
         --vt-dot: radial-gradient(circle, var(--text-faint) 1.4px, transparent 1.8px);
         background-image: var(--vt-dot), var(--vt-dot), var(--vt-dot);
-        background-size: 16px 16px;
+        background-size: 4px 4px;
         background-repeat: no-repeat;
 }
 
@@ -664,6 +662,109 @@ table.vt td.vt-diag {
         height: 16px;
         background: var(--background-modifier-border);
         margin: 0 4px;
+}
+
+/* ===== 移动端紧凑浮层右键菜单（替代手机端底部大抽屉，贴近选区/文本） ===== */
+
+.vt-pop-menu {
+        position: fixed;
+        z-index: var(--layer-popover, 100);
+        min-width: 168px;
+        max-width: min(232px, calc(100vw - 16px));
+        max-height: calc(100vh - 24px);
+        overflow-y: auto;
+        overscroll-behavior: contain;
+        -webkit-overflow-scrolling: touch;
+        padding: 4px;
+        box-sizing: border-box;
+        background: var(--background-primary);
+        border: 1px solid var(--background-modifier-border);
+        border-radius: 10px;
+        box-shadow: var(--shadow-s, 0 4px 16px rgba(0, 0, 0, 0.22));
+        color: var(--text-normal);
+        font-size: 13px;
+        line-height: 1.3;
+        user-select: none;
+        -webkit-user-select: none;
+}
+
+.vt-pop-menu.vt-pop-scrollable {
+        touch-action: pan-y;
+}
+
+/* 互斥规则：已有单元格选中态时禁止框选单元格文字 */
+.vt-table-wrap.vt-has-sel td,
+.vt-table-wrap.vt-has-sel td * {
+        -webkit-user-select: none !important;
+        user-select: none !important;
+}
+
+/* 设置面板：关闭工具栏开关时下拉菜单置灰不可用 */
+.vt-select-disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+        pointer-events: none;
+}
+
+.vt-pop-group {
+        display: flex;
+        align-items: center;
+        justify-content: flex-start;
+        padding: 2px 4px;
+        gap: 2px;
+}
+
+.vt-pop-icon {
+        width: 28px;
+        height: 28px;
+        flex: 0 0 auto;
+}
+
+.vt-pop-item {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 6px 8px;
+        border-radius: 6px;
+        cursor: pointer;
+        white-space: nowrap;
+}
+
+.vt-pop-item:active,
+.vt-pop-item:hover,
+.vt-pop-icon:active {
+        background: var(--background-modifier-hover);
+}
+
+.vt-pop-item.is-checked {
+        color: var(--interactive-accent);
+        font-weight: 500;
+}
+
+.vt-pop-item-icon {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        width: 16px;
+        height: 16px;
+        color: var(--text-muted);
+        flex-shrink: 0;
+}
+
+.vt-pop-item-icon svg {
+        width: 15px;
+        height: 15px;
+}
+
+.vt-pop-item-label {
+        overflow: hidden;
+        text-overflow: ellipsis;
+}
+
+.vt-pop-sep {
+        height: 1px;
+        background: var(--background-modifier-border);
+        margin: 3px 4px;
 }
 
 /* ===== 设置面板：表格样式折叠板块 ===== */
